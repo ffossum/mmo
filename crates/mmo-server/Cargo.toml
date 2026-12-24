@@ -1,0 +1,12 @@
+[package]
+name = "mmo-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bevy = { workspace = true, default-features = false, features = ["std"] }
+mmo-protocol.workspace = true
+mmo-sim.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

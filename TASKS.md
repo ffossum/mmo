@@ -1,43 +1,36 @@
 # TASKS.md — Active Phase State
 
 ## Current Focus
-**Active Phase:** Phase 1 — Cargo Workspace, Protocol Core & Shared `avian3d` Simulation (see [PLAN.md](./PLAN.md))
+**Active Phase:** Phase 2 — QUIC (`quinn`) Transport & Async-to-Bevy Bridge (see [PLAN.md](./PLAN.md))
 
 ## Checklist
 
-### 1. Cargo Workspace Scaffolding
-- [ ] Create root `Cargo.toml` workspace manifest with shared dependency definitions (`bevy 0.20`, `avian3d 0.8`, `quinn 0.11`, `serde`, `serde_json`, `tokio`, `tracing`, `thiserror`)
-- [ ] Create `.gitignore` for Rust/Cargo artifacts, local SQLite DB files, and IDE files
-- [ ] Verify dependency resolution and exact compatible feature flags for `bevy` (headless subset vs client) and `avian3d` via `cargo check`
+### 1. Workspace & Crate Setup (`crates/mmo-net`)
+- [ ] Add `quinn 0.11`, `tokio`, `rustls`, `rcgen`, and `crossbeam-channel` to root `Cargo.toml` workspace dependencies and add `crates/mmo-net` to workspace members
+- [ ] Create `crates/mmo-net/Cargo.toml` depending on `mmo-protocol` (no Bevy rendering/windowing deps)
 
-### 2. Protocol Crate (`crates/mmo-protocol`)
-- [ ] Create `crates/mmo-protocol/Cargo.toml` (pure data + `serde` + `serde_json` + `thiserror`; no Bevy/quinn/DB deps)
-- [ ] Implement core domain IDs in `crates/mmo-protocol/src/ids.rs` (`EntityId`, `ZoneId`, `SessionId`, `CharacterId`, `OwnershipEpoch`, `Tick`)
-- [ ] Implement `Codec` trait and `JsonCodec` in `crates/mmo-protocol/src/codec.rs`
-- [ ] Implement PoC message enums in `crates/mmo-protocol/src/messages.rs` (`ControlClientMsg`, `ControlServerMsg`, `InputCommand`, `InputBundle`, `WorldSnapshot`, `EntitySnapshot`)
-- [ ] Add unit tests in `crates/mmo-protocol/src/lib.rs` (or `tests/`) verifying JSON round-trip and tagged schema stability
+### 2. TLS Dev Certificates & Framing (`crates/mmo-net/src/`)
+- [ ] Implement dev self-signed TLS certificate generation (`rcgen`) and insecure/pinned dev verifier config in `crates/mmo-net/src/tls.rs` (explicitly marked dev-only)
+- [ ] Implement length-prefixed reliable control stream framing (`u32` big-endian length + `MAX_CONTROL_FRAME_BYTES` cap) and MTU-checked datagram send/recv using `mmo_protocol::Codec` in `crates/mmo-net/src/framing.rs`
 
-### 3. Shared Simulation Crate (`crates/mmo-sim`)
-- [ ] Create `crates/mmo-sim/Cargo.toml` depending only on headless `bevy` subset, `avian3d`, and `mmo-protocol`
-- [ ] Implement deterministic terrain generator & shared obstacle layout in `crates/mmo-sim/src/terrain.rs` (`WorldSeed` -> height grid, `avian3d` heightfield & cuboid colliders)
-- [ ] Implement `CharacterState`, movement constants, and pure/deterministic `step_character` kinematic capsule controller (`avian3d` `SpatialQuery` collide-and-slide, ground check, slope limit, jumping, gravity) in `crates/mmo-sim/src/movement.rs`
-- [ ] Expose `MmoSimPlugin` (30 Hz `FixedUpdate` setup + `avian3d` integration) in `crates/mmo-sim/src/lib.rs`
-- [ ] Add unit/integration tests in `crates/mmo-sim/tests/simulation.rs` verifying determinism across two headless worlds, terrain landing, walkable slopes vs steep walls, and jumping
+### 3. QUIC Server & Client Endpoints + Async Bridge
+- [ ] Implement `QuicServerEndpoint` and per-session connection tasks bridging inbound/outbound control & datagram messages over bounded channels in `crates/mmo-net/src/server.rs`
+- [ ] Implement `QuicClientEndpoint` and client session handle with non-blocking try-recv / send methods for Bevy integration in `crates/mmo-net/src/client.rs`
+- [ ] Implement configurable network fault-injection wrapper (artificial latency, jitter, packet drop) in `crates/mmo-net/src/sim_net.rs` for Phase 4 reconciliation tests
 
-### 4. Stub Server & Client Binaries
-- [ ] Create `crates/mmo-server/Cargo.toml` and minimal `crates/mmo-server/src/main.rs` booting headless `MmoSimPlugin`
-- [ ] Create `crates/mmo-client/Cargo.toml` and minimal `crates/mmo-client/src/main.rs` linking `mmo-sim`
-- [ ] Verify headless server dependency hygiene (`cargo tree -p mmo-server` excludes `bevy_render` / `bevy_winit`)
-
-### 5. Phase 1 Verification
+### 4. Phase 2 Verification
+- [ ] Add localhost QUIC integration tests in `crates/mmo-net/tests/quic_transport.rs` covering:
+  - Client ↔ Server handshake (`ClientHello` / `ServerWelcome`) over reliable control stream
+  - High-rate `InputBundle` and `WorldSnapshot` exchange over unreliable datagrams
+  - Graceful disconnect and abrupt drop cleanup without panics or leaked tasks
 - [ ] Run `cargo fmt --all -- --check`
 - [ ] Run `cargo clippy --workspace --all-targets -- -D warnings`
-- [ ] Run `cargo test --workspace` and verify all Phase 1 Definition of Done checks pass
+- [ ] Run `cargo test --workspace` and verify `cargo tree -p mmo-server` remains headless
 
 ## Blockers / Open Questions
-- Verify exact `avian3d 0.8` + `bevy 0.20` minimal headless feature flags on first `cargo check` (sandbox has no network; Cargo dependency download will require unsandboxed `cargo fetch` / `cargo check` when starting Phase 1).
+- None. Note: macOS `/usr/bin/cc` and `/usr/bin/git` shims require running outside the default sandbox on this machine; keep Cargo fetching separate and run verification cleanly.
 
 ## Last Session Summary
-- Completed **Phase 0**: finalized all architectural decisions with the user (Option 3 Distributed Zones, native desktop clients, QUIC/`quinn` + swappable `JsonCodec`, server-authoritative `avian3d` with CSP/reconciliation/interpolation, storage trait SQLite → PostgreSQL).
-- Authored full goal technical architecture docs under `docs/` (`ARCHITECTURE.md`, `NETWORK_PROTOCOL.md`, `SIMULATION_AND_PHYSICS.md`, `PERSISTENCE_AND_SERVICES.md`) and archived the 4-option topology comparison in `docs/topology-options/`.
-- Initialized multi-agent governance files (`AGENTS.md`, `PLAN.md`, `TASKS.md`, `DECISION_LOG.md`) and primed `TASKS.md` for Phase 1.
+- Completed **Phase 1**: scaffolded Rust edition 2024 workspace (`Cargo.toml`, `.gitignore`), implemented `mmo-protocol` (typed IDs, `Codec` trait + `JsonCodec`, JSON v1 control/datagram messages with input sanitization), `mmo-sim` (headless Bevy `0.20` + `avian3d 0.8` 30 Hz `MmoSimPlugin`, deterministic terrain heightfield + static obstacles, kinematic capsule `step_character`), and compiling `mmo-server` / `mmo-client` binaries.
+- Verified all Phase 1 Definition of Done checks: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`4/4` `mmo-protocol` + `5/5` `mmo-sim` tests passed), and `cargo tree -p mmo-server` excludes `bevy_render` and `bevy_winit`.
+- Documented `avian3d 0.8` headless feature flags and `Collider::heightfield` column-major `(ix, iz)` grid convention in `DECISION_LOG.md` (ADR-009) so Phase 3 client mesh generation matches physics exactly.

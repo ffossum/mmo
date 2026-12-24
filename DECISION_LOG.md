@@ -55,3 +55,10 @@ Concise log of major architectural decisions and non-obvious constraints so futu
 - **Status:** Accepted
 - **Decision:** Build a lightweight custom Bevy replication layer and 2D spatial grid AOI over `mmo-net` + `mmo-protocol` rather than adopting an all-in-one high-level networking crate (`lightyear` / `bevy_replicon`).
 - **Rationale:** Gives full control over human-readable JSON framing, MMO-specific AOI bandwidth budgets, Gateway multiplexing, and seamless cross-zone ghost/handoff protocols.
+
+### ADR-009: Headless Bevy `0.20` / `avian3d 0.8` Feature Flags & Heightfield Grid Convention
+- **Date:** 2026-12-25
+- **Status:** Accepted
+- **Decision:** Configure `mmo-sim` and `mmo-server` with `bevy = { default-features = false, features = ["std"] }` and `avian3d = { default-features = false, features = ["3d", "parry-f32", "default-collider"] }`. In `WorldTerrainConfig::build_height_grid`, enforce square subdivision counts (`subdivisions_x == subdivisions_z`) and iterate outer over `X`, inner over `Z`.
+- **Rationale:** `avian3d 0.8` has no standalone `f32` feature (`parry-f32` selects `f32`), and `Collider::heightfield` flattens `Vec<Vec<f32>>` linearly into `parry3d`'s column-major `Array2` (`flat_index = iz + ix * nrows`). Keeping square subdivisions and outer-`X`/inner-`Z` layout guarantees exact geometric alignment between `sample_height(x, z)`, physics colliders, and future Phase 3 client terrain meshes.
+- **Constraint:** Headless `mmo-sim` tests must set `TimeUpdateStrategy::ManualDuration(fixed_step)` so `MinimalPlugins`'s `TimePlugin` advances deterministically by exactly 1 fixed tick per `app.update()`.

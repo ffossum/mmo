@@ -1,0 +1,276 @@
+use bevy::app::ScheduleRunnerPlugin;
+use bevy::prelude::*;
+use bevy::time::TimeUpdateStrategy;
+use mmo_protocol::{EntityId, InputCommand};
+use mmo_sim::{
+    CHARACTER_HALF_HEIGHT, CharacterState, DEFAULT_WORLD_SEED, MmoSimPlugin, NetEntityId,
+    PendingInput, SimTick, WorldTerrainConfig,
+};
+
+fn build_headless_sim_app(seed: u64) -> App {
+    let mut app = App::new();
+    app.add_plugins((
+        MinimalPlugins.set(ScheduleRunnerPlugin::run_once()),
+        MmoSimPlugin { world_seed: seed },
+    ));
+    let fixed_step = app.world().resource::<Time<Fixed>>().timestep();
+    app.insert_resource(TimeUpdateStrategy::ManualDuration(fixed_step));
+    // Run startup + two updates so Bevy TimePlugin and avian3d SpatialQuery index initialize cleanly.
+    app.finish();
+    app.cleanup();
+    app.update();
+    app.update();
+    app
+}
+
+fn spawn_test_character(app: &mut App, state: CharacterState) -> Entity {
+    app.world_mut()
+        .spawn((
+            NetEntityId(EntityId(1)),
+            state,
+            PendingInput::default(),
+            Transform::from_translation(state.position),
+        ))
+        .id()
+}
+
+fn step_fixed_ticks(app: &mut App, entity: Entity, inputs: &[InputCommand]) {
+    for &cmd in inputs {
+        let before = app.world().resource::<SimTick>().0;
+        app.world_mut().entity_mut(entity).insert(PendingInput(cmd));
+        app.update();
+        let after = app.world().resource::<SimTick>().0;
+        assert_eq!(
+            after.raw(),
+            before.raw() + 1,
+            "each manual update should advance exactly 1 fixed tick"
+        );
+    }
+}
+
+#[test]
+fn determinism_two_headless_worlds_produce_identical_states() {
+    let mut world_a = build_headless_sim_app(DEFAULT_WORLD_SEED);
+    let mut world_b = build_headless_sim_app(DEFAULT_WORLD_SEED);
+
+    let start = CharacterState::standing_at(0.0, 0.0, 0.0, 0.0);
+    let ent_a = spawn_test_character(&mut world_a, start);
+    let ent_b = spawn_test_character(&mut world_b, start);
+
+    let mut script = Vec::new();
+    for seq in 1..=90u64 {
+        script.push(InputCommand {
+            seq,
+            move_forward: 1.0,
+            move_right: if seq > 30 { 0.5 } else { 0.0 },
+            yaw: (seq as f32) * 0.02,
+            jump: seq == 15 || seq == 55,
+        });
+    }
+
+    step_fixed_ticks(&mut world_a, ent_a, &script);
+    step_fixed_ticks(&mut world_b, ent_b, &script);
+
+    let state_a = *world_a.world().get::<CharacterState>(ent_a).unwrap();
+    let state_b = *world_b.world().get::<CharacterState>(ent_b).unwrap();
+
+    assert!(
+        state_a.position.distance(state_b.position) < 1e-5,
+        "positions diverged: {:?} vs {:?}",
+        state_a.position,
+        state_b.position
+    );
+    assert!(
+        state_a.velocity.distance(state_b.velocity) < 1e-5,
+        "velocities diverged: {:?} vs {:?}",
+        state_a.velocity,
+        state_b.velocity
+    );
+    assert_eq!(state_a.grounded, state_b.grounded);
+    // Verify the character actually moved far from origin.
+    assert!(state_a.position.length() > 10.0);
+}
+
+#[test]
+fn character_falls_and_lands_on_terrain_heightfield() {
+    let mut app = build_headless_sim_app(DEFAULT_WORLD_SEED);
+    let config = WorldTerrainConfig::new(DEFAULT_WORLD_SEED);
+
+    // Spawn at (24.0, height + 4.0, 20.0) over rolling hills, airborne.
+    let x = 24.0;
+    let z = 20.0;
+    let expected_ground = config.sample_height(x, z);
+    let start = CharacterState {
+        position: Vec3::new(x, expected_ground + CHARACTER_HALF_HEIGHT + 4.0, z),
+        velocity: Vec3::ZERO,
+        yaw: 0.0,
+        grounded: false,
+    };
+    let entity = spawn_test_character(&mut app, start);
+
+    let idle: Vec<InputCommand> = (1..=60)
+        .map(|seq| InputCommand {
+            seq,
+            ..Default::default()
+        })
+        .collect();
+    step_fixed_ticks(&mut app, entity, &idle);
+
+    let final_state = *app.world().get::<CharacterState>(entity).unwrap();
+    assert!(final_state.grounded, "character should land on terrain");
+    let expected_center_y = expected_ground + CHARACTER_HALF_HEIGHT;
+    assert!(
+        (final_state.position.y - expected_center_y).abs() < 0.15,
+        "expected center y near {expected_center_y}, got {}",
+        final_state.position.y
+    );
+}
+
+#[test]
+fn character_stops_at_blocking_wall_and_steps_up_low_ledge() {
+    let mut app = build_headless_sim_app(DEFAULT_WORLD_SEED);
+
+    // 1. Run east (+X) toward the wall centered at x = 9.0 (face at x = 8.0).
+    let start_east = CharacterState::standing_at(5.0, 0.0, 0.0, -std::f32::consts::FRAC_PI_2);
+    let ent_wall = spawn_test_character(&mut app, start_east);
+    let run_east: Vec<InputCommand> = (1..=60)
+        .map(|seq| InputCommand {
+            seq,
+            move_forward: 1.0,
+            move_right: 0.0,
+            yaw: -std::f32::consts::FRAC_PI_2,
+            jump: false,
+        })
+        .collect();
+    step_fixed_ticks(&mut app, ent_wall, &run_east);
+
+    let wall_state = *app.world().get::<CharacterState>(ent_wall).unwrap();
+    assert!(
+        wall_state.position.x < 7.7,
+        "character should be blocked before wall face at x=8.0, got x={}",
+        wall_state.position.x
+    );
+    assert!(
+        wall_state.position.x > 7.0,
+        "character should advance up to wall face, got x={}",
+        wall_state.position.x
+    );
+
+    // 2. Run west (-X) onto the low 0.30m step centered at x = -6.0 (x = -7.5..-4.5).
+    // 12 ticks at 7.0 m/s = 2.8m travel -> lands cleanly on top of the ledge around x = -5.8.
+    let start_west = CharacterState::standing_at(-3.0, 0.0, 0.0, std::f32::consts::FRAC_PI_2);
+    let ent_step = spawn_test_character(&mut app, start_west);
+    let run_west: Vec<InputCommand> = (1..=12)
+        .map(|seq| InputCommand {
+            seq,
+            move_forward: 1.0,
+            move_right: 0.0,
+            yaw: std::f32::consts::FRAC_PI_2,
+            jump: false,
+        })
+        .collect();
+    step_fixed_ticks(&mut app, ent_step, &run_west);
+
+    let step_state = *app.world().get::<CharacterState>(ent_step).unwrap();
+    assert!(
+        step_state.position.x < -5.0 && step_state.position.x > -7.5,
+        "character should be standing on the low step (-7.5..-4.5), got x={}",
+        step_state.position.x
+    );
+    assert!(
+        step_state.position.y > CHARACTER_HALF_HEIGHT + 0.20,
+        "character should have stepped up onto 0.30m ledge, got y={}",
+        step_state.position.y
+    );
+}
+
+#[test]
+fn character_jumps_and_lands_cleanly() {
+    let mut app = build_headless_sim_app(DEFAULT_WORLD_SEED);
+    let start = CharacterState::standing_at(0.0, 0.0, 0.0, 0.0);
+    let entity = spawn_test_character(&mut app, start);
+
+    // Tick 1: press jump.
+    step_fixed_ticks(
+        &mut app,
+        entity,
+        &[InputCommand {
+            seq: 1,
+            jump: true,
+            ..Default::default()
+        }],
+    );
+
+    let after_jump = *app.world().get::<CharacterState>(entity).unwrap();
+    assert!(
+        !after_jump.grounded,
+        "character should be airborne after jump"
+    );
+    assert!(after_jump.position.y > start.position.y + 0.1);
+
+    let mut max_y = after_jump.position.y;
+    for seq in 2..=40u64 {
+        step_fixed_ticks(
+            &mut app,
+            entity,
+            &[InputCommand {
+                seq,
+                ..Default::default()
+            }],
+        );
+        let st = *app.world().get::<CharacterState>(entity).unwrap();
+        max_y = max_y.max(st.position.y);
+    }
+
+    assert!(
+        max_y > start.position.y + 1.0,
+        "jump apex should exceed +1.0m, got delta={}",
+        max_y - start.position.y
+    );
+    let landed = *app.world().get::<CharacterState>(entity).unwrap();
+    assert!(landed.grounded, "character should land back on plaza");
+    assert!((landed.position.y - start.position.y).abs() < 0.08);
+}
+
+#[test]
+fn character_climbs_walkable_terrain_slopes() {
+    let mut app = build_headless_sim_app(DEFAULT_WORLD_SEED);
+    let config = WorldTerrainConfig::new(DEFAULT_WORLD_SEED);
+
+    // Start at the edge of the flat plaza and run out across the rolling hills (+Z / -X).
+    let start_x = -12.0;
+    let start_z = 12.0;
+    let start_ground = config.sample_height(start_x, start_z);
+    let start = CharacterState::standing_at(start_x, start_ground, start_z, std::f32::consts::PI);
+    let entity = spawn_test_character(&mut app, start);
+
+    // Run for 3 seconds (90 ticks = ~21m) across hilly terrain.
+    let run_hills: Vec<InputCommand> = (1..=90)
+        .map(|seq| InputCommand {
+            seq,
+            move_forward: 1.0,
+            move_right: 0.0,
+            yaw: std::f32::consts::PI,
+            jump: false,
+        })
+        .collect();
+    step_fixed_ticks(&mut app, entity, &run_hills);
+
+    let final_state = *app.world().get::<CharacterState>(entity).unwrap();
+    assert!(
+        final_state.grounded,
+        "character should remain grounded on walkable slopes"
+    );
+    assert!(
+        final_state.position.z > start_z + 18.0,
+        "character should traverse rolling hills smoothly, got z={}",
+        final_state.position.z
+    );
+    let expected_ground = config.sample_height(final_state.position.x, final_state.position.z);
+    let expected_y = expected_ground + CHARACTER_HALF_HEIGHT;
+    assert!(
+        (final_state.position.y - expected_y).abs() < 0.25,
+        "character y ({}) should track terrain heightfield ({expected_y})",
+        final_state.position.y
+    );
+}

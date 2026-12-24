@@ -1,0 +1,10 @@
+/target
+**/*.rs.bk
+*.pdb
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.db
+.DS_Store
+.idea/
+.vscode/

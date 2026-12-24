@@ -1,0 +1,10 @@
+[package]
+name = "mmo-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bevy.workspace = true
+mmo-protocol.workspace = true
+mmo-sim.workspace = true

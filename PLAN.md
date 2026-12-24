@@ -17,22 +17,19 @@ Sequential, verifiable engineering phases evolving from a clean Rust/Bevy techni
 
 ---
 
-## [ ] Phase 1: Cargo Workspace, Protocol Core & Shared `avian3d` Simulation
+## [x] Phase 1: Cargo Workspace, Protocol Core & Shared `avian3d` Simulation
 **Goal:** Scaffold the Rust workspace and implement deterministic 30 Hz headless movement, terrain generation, and `avian3d` character collision in `mmo-sim`, plus wire types and `JsonCodec` in `mmo-protocol`.
 **Dependencies:** Phase 0.
-**Key Deliverables:**
-- Workspace `Cargo.toml` pinning `bevy 0.20`, `avian3d 0.8`, `quinn 0.11`, `serde`, `serde_json`, `tokio`, `tracing`.
-- `crates/mmo-protocol`: core IDs (`EntityId`, `ZoneId`, `SessionId`, `OwnershipEpoch`), PoC message enums (`ClientHello`, `ServerWelcome`, `EntitySpawn`, `EntityDespawn`, `InputBundle`, `WorldSnapshot`), `Codec` trait + `JsonCodec`.
-- `crates/mmo-sim`: headless Bevy plugin + `avian3d` static heightfield/obstacle terrain from `WorldSeed`, deterministic kinematic capsule controller (`step_character`) with ground check, jumping, gravity, slopes, and collide-and-slide.
-- Stub binaries `crates/mmo-server` and `crates/mmo-client` compiling cleanly.
-**Definition of Done:**
-- `cargo fmt --all -- --check`
-- `cargo clippy --workspace --all-targets -- -D warnings`
-- `cargo test -p mmo-protocol -p mmo-sim` passes, including:
-  - JSON round-trip serialization tests for all protocol message variants.
-  - Determinism test: two independent headless `mmo-sim` Bevy worlds fed identical `InputCommand` sequences produce identical positions/velocities (`< 1e-5m` error).
-  - Physics behavior tests: character lands on terrain, climbs walkable slopes (`<= 45°`), stops at walls/steep slopes, and jumps cleanly.
-- `cargo check -p mmo-server` succeeds with zero rendering/windowing dependencies (`cargo tree -p mmo-server` excludes `bevy_winit` and `bevy_render`).
+**Completed Deliverables:**
+- Root `Cargo.toml` (edition 2024, resolver 3) + `.gitignore`, pinning `bevy 0.20.1`, `avian3d 0.8.0`, `serde`, `serde_json`, `thiserror`, `tracing`.
+- `crates/mmo-protocol`: strongly-typed IDs (`EntityId`, `ZoneId`, `SessionId`, `CharacterId`, `OwnershipEpoch`, `Tick`), `Codec` trait + `JsonCodec`, PoC message schemas (`ControlClientMsg`, `ControlServerMsg`, `InputCommand` with sanitization, `ClientDatagramMsg`, `ServerDatagramMsg`).
+- `crates/mmo-sim`: headless `MmoSimPlugin` (30 Hz `FixedUpdate`), deterministic `WorldTerrainConfig` heightfield + static obstacles, deterministic kinematic capsule controller `step_character` on `avian3d` `SpatialQuery` (ground probe, slope limit, step-up, collide-and-slide, jumping, gravity).
+- Headless `crates/mmo-server` and native desktop `crates/mmo-client` binaries compiling cleanly.
+**Definition of Done (Verified):**
+- `cargo fmt --all -- --check` — passed.
+- `cargo clippy --workspace --all-targets -- -D warnings` — passed (0 warnings).
+- `cargo test --workspace` — passed (`4/4` `mmo-protocol` round-trip/sanitization tests + `5/5` `mmo-sim` determinism, heightfield landing, wall blocking/step-up, jumping, and slope-climbing tests).
+- `cargo check -p mmo-server` + `cargo tree -p mmo-server` — verified zero `bevy_render` or `bevy_winit` dependencies.
 
 ---
 
