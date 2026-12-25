@@ -1,36 +1,35 @@
 # TASKS.md — Active Phase State
 
 ## Current Focus
-**Active Phase:** Phase 2 — QUIC (`quinn`) Transport & Async-to-Bevy Bridge (see [PLAN.md](./PLAN.md))
+**Active Phase:** Phase 2 — `lightyear 0.31` Networking, Shared Protocol & Headless Integration (see [PLAN.md](./PLAN.md))
 
 ## Checklist
 
-### 1. Workspace & Crate Setup (`crates/mmo-net`)
-- [ ] Add `quinn 0.11`, `tokio`, `rustls`, `rcgen`, and `crossbeam-channel` to root `Cargo.toml` workspace dependencies and add `crates/mmo-net` to workspace members
-- [ ] Create `crates/mmo-net/Cargo.toml` depending on `mmo-protocol` (no Bevy rendering/windowing deps)
+### 1. `MmoSimPlugin` Scheduling (Pre-Wiring)
+- [x] Adopted Option A (`SimSet::Input` → `SimSet::Step` → `SimSet::PostStep`, ADR-013) in `crates/mmo-sim/src/lib.rs` with unit test verification in `crates/mmo-sim/tests/simulation.rs`
 
-### 2. TLS Dev Certificates & Framing (`crates/mmo-net/src/`)
-- [ ] Implement dev self-signed TLS certificate generation (`rcgen`) and insecure/pinned dev verifier config in `crates/mmo-net/src/tls.rs` (explicitly marked dev-only)
-- [ ] Implement length-prefixed reliable control stream framing (`u32` big-endian length + `MAX_CONTROL_FRAME_BYTES` cap) and MTU-checked datagram send/recv using `mmo_protocol::Codec` in `crates/mmo-net/src/framing.rs`
+### 2. Workspace & `lightyear 0.31` Setup
+- [ ] Add `lightyear 0.31` (with exact minimal headless features for server/protocol and client features for `mmo-client`) to root `Cargo.toml` and fetch dependencies
+- [ ] Verify `cargo tree -p mmo-server` still excludes `bevy_render` and `bevy_winit` after adding `lightyear`
 
-### 3. QUIC Server & Client Endpoints + Async Bridge
-- [ ] Implement `QuicServerEndpoint` and per-session connection tasks bridging inbound/outbound control & datagram messages over bounded channels in `crates/mmo-net/src/server.rs`
-- [ ] Implement `QuicClientEndpoint` and client session handle with non-blocking try-recv / send methods for Bevy integration in `crates/mmo-net/src/client.rs`
-- [ ] Implement configurable network fault-injection wrapper (artificial latency, jitter, packet drop) in `crates/mmo-net/src/sim_net.rs` for Phase 4 reconciliation tests
+### 3. Shared Protocol (`crates/mmo-protocol`)
+- [ ] Update `crates/mmo-protocol` to register `lightyear` `ProtocolPlugin` (channels, `InputCommand` inputs, `NetEntityId`, `PlayerAppearance`, `CharacterState` prediction/interpolation registration)
+- [ ] Remove superseded custom `JsonCodec` framing code from `crates/mmo-protocol/src/codec.rs` (keeping clean domain IDs and message types)
 
-### 4. Phase 2 Verification
-- [ ] Add localhost QUIC integration tests in `crates/mmo-net/tests/quic_transport.rs` covering:
-  - Client ↔ Server handshake (`ClientHello` / `ServerWelcome`) over reliable control stream
-  - High-rate `InputBundle` and `WorldSnapshot` exchange over unreliable datagrams
-  - Graceful disconnect and abrupt drop cleanup without panics or leaked tasks
+### 4. Headless Server & Client Networking (`crates/mmo-server`, `crates/mmo-client`)
+- [ ] Wire `lightyear` server plugins into `crates/mmo-server/src/main.rs` (and modular `crates/mmo-server/src/net.rs`) to accept connections, spawn authoritative players on `WorldTerrainConfig`, step via `mmo-sim::step_character`, and replicate state
+- [ ] Wire `lightyear` client plugins into `crates/mmo-client` (headless-testable client networking module) with `Predicted` local player + `Correction` smoothing and `Interpolated` remote players
+
+### 5. Phase 2 Verification
+- [ ] Add localhost automated integration tests verifying 2-client connect/move/jump replication and `LinkConditioner` (100 ms RTT ± 20 ms jitter + 5% loss) prediction convergence & reconciliation
 - [ ] Run `cargo fmt --all -- --check`
 - [ ] Run `cargo clippy --workspace --all-targets -- -D warnings`
-- [ ] Run `cargo test --workspace` and verify `cargo tree -p mmo-server` remains headless
+- [ ] Run `cargo test --workspace` and verify `cargo tree -p mmo-server` excludes `bevy_render` / `bevy_winit`
 
 ## Blockers / Open Questions
-- None. Note: macOS `/usr/bin/cc` and `/usr/bin/git` shims require running outside the default sandbox on this machine; keep Cargo fetching separate and run verification cleanly.
+- None. Ready to add `lightyear 0.31` and start Phase 2 implementation.
 
 ## Last Session Summary
-- Completed **Phase 1**: scaffolded Rust edition 2024 workspace (`Cargo.toml`, `.gitignore`), implemented `mmo-protocol` (typed IDs, `Codec` trait + `JsonCodec`, JSON v1 control/datagram messages with input sanitization), `mmo-sim` (headless Bevy `0.20` + `avian3d 0.8` 30 Hz `MmoSimPlugin`, deterministic terrain heightfield + static obstacles, kinematic capsule `step_character`), and compiling `mmo-server` / `mmo-client` binaries.
-- Verified all Phase 1 Definition of Done checks: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (`4/4` `mmo-protocol` + `5/5` `mmo-sim` tests passed), and `cargo tree -p mmo-server` excludes `bevy_render` and `bevy_winit`.
-- Documented `avian3d 0.8` headless feature flags and `Collider::heightfield` column-major `(ix, iz)` grid convention in `DECISION_LOG.md` (ADR-009) so Phase 3 client mesh generation matches physics exactly.
+- Refined architecture after critical review (ADR-010 through ADR-012): adopted `lightyear 0.31` for Client ↔ Zone networking/CSP/reconciliation/interpolation/AOI, locked no cross-border combat + no zone layering (with 6-lever crowded capital city strategy), and documented deferred `MmoSimPlugin` scheduling options in `docs/sim-scheduling-options/`.
+- Optimized `crates/mmo-sim`: stripped unused `avian3d` dynamic solver/joint/narrowphase/force/mass/interpolation plugins down to the 7-plugin spatial-query subset, cached the character capsule `Collider` via `OnceLock`, added idle grounded physics sleep, and replaced the cross-world determinism test with an idle-sleep test.
+- Updated `AGENTS.md`, `PLAN.md`, `TASKS.md`, `DECISION_LOG.md`, and `docs/*.md` to stay 100% consistent and ready for Phase 2 (`lightyear 0.31` integration).

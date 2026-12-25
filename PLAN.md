@@ -18,108 +18,94 @@ Sequential, verifiable engineering phases evolving from a clean Rust/Bevy techni
 ---
 
 ## [x] Phase 1: Cargo Workspace, Protocol Core & Shared `avian3d` Simulation
-**Goal:** Scaffold the Rust workspace and implement deterministic 30 Hz headless movement, terrain generation, and `avian3d` character collision in `mmo-sim`, plus wire types and `JsonCodec` in `mmo-protocol`.
+**Goal:** Scaffold the Rust workspace and implement 30 Hz headless movement, terrain generation, and minimal `avian3d` character collision in `mmo-sim`, plus domain IDs and base message types in `mmo-protocol`.
 **Dependencies:** Phase 0.
 **Completed Deliverables:**
-- Root `Cargo.toml` (edition 2024, resolver 3) + `.gitignore`, pinning `bevy 0.20.1`, `avian3d 0.8.0`, `serde`, `serde_json`, `thiserror`, `tracing`.
-- `crates/mmo-protocol`: strongly-typed IDs (`EntityId`, `ZoneId`, `SessionId`, `CharacterId`, `OwnershipEpoch`, `Tick`), `Codec` trait + `JsonCodec`, PoC message schemas (`ControlClientMsg`, `ControlServerMsg`, `InputCommand` with sanitization, `ClientDatagramMsg`, `ServerDatagramMsg`).
-- `crates/mmo-sim`: headless `MmoSimPlugin` (30 Hz `FixedUpdate`), deterministic `WorldTerrainConfig` heightfield + static obstacles, deterministic kinematic capsule controller `step_character` on `avian3d` `SpatialQuery` (ground probe, slope limit, step-up, collide-and-slide, jumping, gravity).
+- Root `Cargo.toml` (edition 2024, resolver 3) + `.gitignore`, pinning `bevy 0.20.1`, `avian3d 0.8.0`, `serde`, `thiserror`, `tracing`.
+- `crates/mmo-protocol`: strongly-typed IDs (`EntityId`, `ZoneId`, `SessionId`, `CharacterId`, `OwnershipEpoch`, `Tick`) and sanitized `InputCommand`.
+- `crates/mmo-sim`: headless `MmoSimPlugin` (30 Hz `FixedUpdate`, minimal `avian3d` spatial-query plugin subset per ADR-012), deterministic `WorldTerrainConfig` heightfield + static obstacles, kinematic capsule controller `step_character` with cached collider and idle physics sleep.
 - Headless `crates/mmo-server` and native desktop `crates/mmo-client` binaries compiling cleanly.
 **Definition of Done (Verified):**
 - `cargo fmt --all -- --check` — passed.
 - `cargo clippy --workspace --all-targets -- -D warnings` — passed (0 warnings).
-- `cargo test --workspace` — passed (`4/4` `mmo-protocol` round-trip/sanitization tests + `5/5` `mmo-sim` determinism, heightfield landing, wall blocking/step-up, jumping, and slope-climbing tests).
+- `cargo test --workspace` — passed (`mmo-protocol` + `mmo-sim` heightfield landing, wall blocking/step-up, jumping, walkable slope traversal, and idle sleep tests).
 - `cargo check -p mmo-server` + `cargo tree -p mmo-server` — verified zero `bevy_render` or `bevy_winit` dependencies.
 
 ---
 
-## [ ] Phase 2: QUIC (`quinn`) Transport & Async-to-Bevy Bridge
-**Goal:** Build `crates/mmo-net` with `quinn` reliable length-prefixed control streams and unreliable datagrams using `Codec`, plus self-signed dev TLS certificates and bounded channels for Bevy integration.
-**Dependencies:** Phase 1.
+## [ ] Phase 2: `lightyear 0.31` Networking, Shared Protocol & Headless Integration
+**Goal:** Integrate **`lightyear 0.31`** across `mmo-protocol`, `mmo-server`, and `mmo-client` for server-authoritative movement replication, client-side prediction (CSP), rollback reconciliation, and remote entity interpolation—verified end-to-end with headless integration tests and `LinkConditioner`.
+**Dependencies:** Phase 1 (uses `SimSet::Input` → `SimSet::Step` → `SimSet::PostStep` per ADR-013).
 **Key Deliverables:**
-- `crates/mmo-net`: `QuicServerEndpoint`, `QuicClientEndpoint`, `SessionConnection`, framing for control streams (4-byte length prefix, max frame guard) and datagrams (MTU check).
-- Dev self-signed certificate generation (`rcgen`) gated to dev/test configuration.
-- Configurable fault-injection wrapper (artificial latency, jitter, packet drop) for Phase 4 reconciliation tests.
+- Add `lightyear 0.31` to workspace (`mmo-protocol`, headless `mmo-server`, `mmo-client`); remove superseded custom `JsonCodec` scaffolding where replaced by `lightyear` registration.
+- `crates/mmo-protocol`: shared `ProtocolPlugin` registering `CharacterState` (`Predicted` + `Correction` for local player, `Interpolated` for remote players), `NetEntityId`, `PlayerAppearance`, `InputCommand` inputs, and reliable `ControlChannel` (`ClientHello` / `ServerWelcome`).
+- `crates/mmo-server`: headless 30 Hz Bevy + `lightyear` server accepting clients, spawning authoritative capsule players on `WorldTerrainConfig`, processing inputs via `mmo-sim::step_character`, and replicating state.
+- Headless automated integration tests verifying:
+  - 2 clients connect over localhost, move/jump simultaneously, and observe each other's replicated state.
+  - Under `lightyear` `LinkConditioner` (**100 ms RTT ± 20 ms jitter + 5% packet loss**), predicted client state converges smoothly (`< 0.05m` after stopping) and forced server corrections reconcile cleanly.
 **Definition of Done:**
 - `cargo fmt --all -- --check`
 - `cargo clippy --workspace --all-targets -- -D warnings`
-- `cargo test -p mmo-net` passes automated localhost QUIC integration tests verifying:
-  - Client ↔ Server handshake (`ClientHello` / `ServerWelcome`) over reliable stream.
-  - High-rate `InputBundle` and `WorldSnapshot` exchange over unreliable datagrams.
-  - Graceful disconnect and abrupt drop cleanup without panics or leaked tasks.
+- `cargo test --workspace` passes including localhost 2-client replication and `LinkConditioner` reconciliation tests.
+- `cargo tree -p mmo-server` confirms zero `bevy_render` or `bevy_winit` dependencies.
 
 ---
 
-## [ ] Phase 3: Server-Authoritative Multiplayer Movement & 3D Geometric Client
-**Goal:** Deliver the first end-to-end playable multiplayer loop: headless Bevy server simulating multiple players on the shared terrain, and a native desktop Bevy 3D client rendering geometric characters and landscape.
+## [ ] Phase 3: Playable 3D Geometric Client (PoC Milestone Complete)
+**Goal:** Deliver the complete visual & interactive tech PoC: native desktop Bevy 3D client rendering the simple geometric landscape and capsule characters with Classic WoW–style controls, smooth `lightyear` CSP/correction, remote interpolation, and debug HUD.
 **Dependencies:** Phase 2.
 **Key Deliverables:**
-- `crates/mmo-server`: headless 30 Hz Bevy app accepting QUIC clients, spawning capsule players on the shared terrain, consuming `InputBundle`s in `FixedUpdate`, and broadcasting `EntitySpawn`/`EntityDespawn` + `WorldSnapshot`s.
-- `crates/mmo-client`: native Bevy 3D app rendering procedural heightfield terrain + geometric obstacles + capsule characters with facing visors, Classic WoW–style orbit camera (LMB orbit, RMB turn + WASD/Space), sending `InputBundle`s over QUIC.
-- Headless server integration test spawning 2 simulated clients moving simultaneously and verifying mutually visible authoritative position updates.
+- `crates/mmo-client`:
+  - Procedural 3D terrain mesh generated directly from `WorldTerrainConfig::sample_height(x, z)` (vertex-shaded by elevation/slope) + geometric obstacle meshes matching `WorldTerrainConfig::static_obstacles()`.
+  - Geometric character visuals: colored capsule matching `0.4m` radius / `1.0m` cylinder height + front facing visor/box + simple nameplate/color identity.
+  - Classic WoW–style third-person orbit camera (scroll zoom, LMB independent orbit, RMB camera + character yaw turn, WASD + Space).
+  - Visual smoothing (`lightyear` `Correction` / `FrameInterpolation`) for predicted player and buffered interpolation for remote players.
+  - Toggleable `F3` debug HUD (RTT, tick offset, entity count, optional server-confirmed wireframe ghost).
 **Definition of Done:**
 - `cargo fmt --all -- --check`
 - `cargo clippy --workspace --all-targets -- -D warnings`
-- `cargo test --workspace` passes including the 2-client headless multiplayer movement integration test.
-- Manual smoke check: launch `cargo run -p mmo-server` and 2 instances of `cargo run -p mmo-client`; both geometric characters see each other move and jump across the landscape.
+- `cargo test --workspace` passes.
+- Manual smoke test: launch `cargo run -p mmo-server` and 2 instances of `cargo run -p mmo-client`; both geometric characters run, jump, climb hills, collide with obstacles, and see each other move smoothly across the landscape.
 
 ---
 
-## [ ] Phase 4: Client-Side Prediction, Reconciliation & Remote Interpolation (PoC Milestone Complete)
-**Goal:** Make movement feel crisp under real-world latency and packet loss via full client-side prediction (CSP), deterministic rollback/replay reconciliation with visual smoothing, and remote entity interpolation.
+## [ ] Phase 4: Storage Trait (`mmo-storage`), SQLite Persistence & Dynamic Priority AOI
+**Goal:** Add trait-abstracted persistence (saving/restoring character positions across reconnects and restarts) and 2D spatial grid + dynamic priority/rate-decaying AOI (scaling crowded capital cities without zone layering), validated by a 100+ bot load harness.
 **Dependencies:** Phase 3.
 **Key Deliverables:**
-- Client input ring buffer (cap 128) storing `(seq, InputCommand, PredictedState)`.
-- Local `mmo-sim` prediction in `FixedUpdate` + server snapshot reconciliation (`last_processed_input_seq` rewind + replay + exponential visual error decay).
-- Remote entity interpolation buffer (100 ms render delay, linear/slerp interpolation, 150 ms max extrapolation cap).
-- Client debug HUD (`F3` toggle) showing RTT, server tick offset, reconciliation count, and optional authoritative ghost wireframe.
-**Definition of Done:**
-- `cargo fmt --all -- --check`
-- `cargo clippy --workspace --all-targets -- -D warnings`
-- `cargo test --workspace` passes simulated-network reconciliation tests under **100 ms RTT ± 20 ms jitter + 5% datagram loss**, verifying:
-  - Client converges within `< 0.05m` of authoritative server state after input stops.
-  - Forced server correction (e.g., server teleport / wall bump) reconciles cleanly without oscillation.
-  - Remote interpolation advances monotonically without NaNs or unbounded extrapolation.
-
----
-
-## [ ] Phase 5: Storage Trait (`mmo-storage`), SQLite Persistence & Spatial Interest Management
-**Goal:** Add trait-abstracted persistence (saving/restoring character positions across reconnects and restarts) and 2D spatial grid AOI culling so server bandwidth scales with local density rather than total player count.
-**Dependencies:** Phase 4.
-**Key Deliverables:**
-- `crates/mmo-storage`: `CharacterRepository` trait with `OwnershipEpoch` fencing, `InMemoryStore`, and `SqliteStore` (with embedded migrations).
+- `crates/mmo-storage`: `CharacterRepository` trait with `OwnershipEpoch` fencing, `InMemoryStore`, and `SqliteStore` (embedded migrations).
 - Server async checkpointing + disconnect/shutdown flush without blocking the 30 Hz tick loop.
-- 2D spatial grid AOI (`32m` cells, `96m` enter / `112m` exit hysteresis) emitting `EntitySpawn`/`EntityDespawn` dynamically.
-- Headless bot load-test harness benchmarking tick duration with 100+ simulated moving clients.
+- 2D spatial grid AOI (`32m` cells, `96m` enter / `112m` exit hysteresis) driving `lightyear` visibility + distance/idle rate-decaying priority budgeting and per-client visible cap (ADR-011).
+- Headless bot load-test harness benchmarking tick duration with 100+ simulated clients (mix of moving and idle city crowds).
 **Definition of Done:**
 - `cargo fmt --all -- --check`
 - `cargo clippy --workspace --all-targets -- -D warnings`
 - `cargo test -p mmo-storage` passes CRUD + `OwnershipEpoch` stale-write rejection tests against both `InMemoryStore` and `SqliteStore`.
 - `cargo test -p mmo-server` passes AOI enter/exit culling tests and reconnect persistence tests.
-- Load harness benchmark runs 100 headless bots on localhost while keeping server p95 tick time `< 16ms` (under half the 33.3ms budget).
+- Load harness runs 100 headless bots on localhost while keeping server p95 tick time `< 16ms` (under half the 33.3ms budget).
 
 ---
 
-## [ ] Phase 6: Gateway Extraction & Seamless Two-Zone Distributed Handoff
-**Goal:** Validate the core Option 3 distributed-zones architecture: extract `mmo-gateway` and run two adjacent `mmo-server` zones with border ghost visibility and seamless hysteresis handoff without disconnecting the client.
-**Dependencies:** Phase 5.
+## [ ] Phase 5: Multi-Zone Distributed Handoff Prototype (Option 3)
+**Goal:** Validate the Option 3 distributed-zones architecture: run two adjacent `mmo-server` zones separated by a non-combat transition corridor with inter-zone border ghost replication and signed-token seamless client handoff.
+**Dependencies:** Phase 4.
 **Key Deliverables:**
-- `crates/mmo-gateway`: standalone QUIC edge proxy routing client sessions to authoritative Zone Servers via internal envelopes.
-- Zone border configuration (overlap band + 8m hysteresis), read-only ghost entity replication across adjacent zones, and `OwnershipEpoch`-fenced handoff protocol.
-- Automated multi-process integration test: client walks across the Zone 1 ↔ Zone 2 boundary and back, sees a stationary entity across the border before crossing, and completes handoff with zero disconnect and continuous movement.
+- Zone border configuration (50m overlap band + 8m hysteresis, non-combat corridor per ADR-011).
+- Internal Zone ↔ Zone messaging (in-memory/local TCP or NATS) streaming read-only border ghost transforms and executing `OwnershipEpoch`-fenced entity handoffs.
+- `ZoneHandoff` reliable control message + client `lightyear` session switch to the target Zone Server.
+- Automated multi-process integration test: client walks across the Zone 1 ↔ Zone 2 corridor, observes a stationary entity across the border before crossing, and completes handoff cleanly.
 **Definition of Done:**
 - `cargo fmt --all -- --check`
 - `cargo clippy --workspace --all-targets -- -D warnings`
-- `cargo test --workspace` passes the 2-zone seamless handoff + border ghost visibility integration test.
+- `cargo test --workspace` passes the 2-zone handoff + border ghost visibility integration test.
 
 ---
 
-## [ ] Phase 7+: Production Realm Evolution (Post-PoC Horizon)
+## [ ] Phase 6+: Production Realm Evolution (Post-PoC Horizon)
 **Goal:** Evolve the validated distributed-zone foundation into a full Classic WoW–inspired realm.
-**Dependencies:** Phase 6.
-**Planned Sub-Phases (to be detailed when Phase 6 completes):**
-- **7A — Binary Delta Wire Codec:** Swap `JsonCodec` for a compact binary codec with quantized transforms and delta compression behind the existing `Codec` trait.
-- **7B — PostgreSQL & Redis/Valkey Backend:** Implement `PostgresStore` for `mmo-storage` and Redis/Valkey session/presence/zone registry + pub/sub.
-- **7C — Instance Servers & Portal Transfers:** On-demand dungeon/raid Bevy processes + explicit portal handoff protocol.
-- **7D — Classic WoW Core Gameplay Loop:** Tab-targeting, server-authoritative combat & Global Cooldown (GCD), spell casting, buffs/auras, NPC AI/aggro/leashing.
-- **7E — Realm Social & Economy Services:** Auth/Character Select service, cross-zone chat, parties/raids, guilds, mail, and transactional Auction House.
+**Dependencies:** Phase 5.
+**Planned Sub-Phases (to be detailed when Phase 5 completes):**
+- **6A — PostgreSQL & Redis/Valkey Backend:** Implement `PostgresStore` for `mmo-storage` and Redis/Valkey session/presence/zone registry + pub/sub.
+- **6B — Instance Servers & Portal Transfers:** On-demand dungeon/raid Bevy processes + explicit atomic portal handoff protocol.
+- **6C — Classic WoW Core Gameplay Loop:** Tab-targeting, server-authoritative combat & Global Cooldown (GCD), spell casting, buffs/auras, NPC AI/aggro/leashing.
+- **6D — Realm Social & Economy Services:** Auth/Character Select service, out-of-band cross-zone chat, parties/raids, guilds, mail, and transactional Auction House.

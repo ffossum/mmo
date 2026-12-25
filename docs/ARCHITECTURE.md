@@ -2,65 +2,59 @@
 
 ## 1. Vision & Design Principles
 
-This project is a **Classic WoW–inspired MMORPG** with both server and client written in **Rust** using the **Bevy** game engine (`0.20`) and **`avian3d`** (`0.8`) physics, targeting native desktop clients (macOS, Windows, Linux).
+This project is a **Classic WoW–inspired MMORPG** with both server and client written in **Rust** using **Bevy (`0.20`)**, **`avian3d` (`0.8`)**, and **`lightyear` (`0.31`)**, targeting native desktop clients (macOS, Windows, Linux).
 
 Our architecture follows six core principles:
 
-1. **Classic Feel, Modern Internals:** Deliver tight-knit ~2,000–5,000 CCU realm communities, seamless continent exploration, and instanced dungeons/raids—built with modern Rust safety, Bevy ECS parallelism, and QUIC networking.
-2. **Server Authority First:** The server is the sole authority for movement, collision, combat, economy, and progression. Clients predict locally for responsiveness and reconcile against authoritative snapshots.
-3. **Shared Deterministic Simulation:** Movement, character physics, and world collision live in a shared headless crate (`mmo-sim`) compiled identically into both the server and client so prediction and authority stay tightly aligned.
-4. **Horizontal Physics Scalability:** Full `avian3d` simulation is partitioned across **Static Zone Servers** and **Dedicated Instance Servers**, ensuring each physics world stays well within its fixed tick budget.
-5. **Evolutionary Abstractions (No Throwaway Rewrites):** The PoC starts lean—single server process, human-readable JSON messages, SQLite/in-memory storage—behind clean crate and trait boundaries (`Transport`, `Codec`, `Storage`, `ZoneId`) that evolve directly into the distributed target topology.
-6. **Headless-First Testability:** Every server and simulation system runs headless with deterministic tests and automated bot/load harnesses—no GPU or windowing required in CI.
+1. **Classic Single-World Feel, Modern Internals:** Deliver tight-knit ~2,000–5,000 CCU realm communities where **everyone on a realm shares one world (no zone layering)**, with seamless continent exploration and instanced dungeons/raids—built with Rust safety, Bevy ECS parallelism, and battle-tested networking (`lightyear`).
+2. **Server Authority First:** The server is the sole authority for movement, collision, combat, economy, and progression. Clients predict locally and reconcile smoothly against authoritative snapshots via `lightyear`.
+3. **Shared Simulation (`mmo-sim`):** Movement, character physics, and world collision live in a shared headless crate (`mmo-sim`) compiled identically into both the server and client so prediction and authority stay tightly aligned.
+4. **Horizontal Physics Scalability:** Server-authoritative `avian3d` spatial queries are partitioned across **Static Zone Servers** and **Dedicated Instance Servers**, with unused dynamic solver plugins disabled until needed and idle grounded characters sleeping cleanly.
+5. **Use Proven Libraries, Own the MMO Architecture:** Leverage `lightyear 0.31` for Client ↔ Zone transport, binary delta replication, CSP/rollback, interpolation, and AOI priority budgeting—while keeping Zone-to-Zone handoff, Auth, Social, and `mmo-storage` persistence cleanly decoupled.
+6. **Headless-First Testability & Portability:** All server and simulation code compiles without GPU/windowing dependencies (`bevy_render` / `bevy_winit`) and avoids platform-specific APIs so future Linux/Windows builds work cleanly.
 
 ---
 
 ## 2. Target System Topology (Realm-Based Distributed Zones)
 
-Each **Realm** supports **~2,000–5,000+ concurrent players** via a stateless Gateway tier, static Zone Servers for seamless continents, ephemeral Instance Servers for dungeons/raids/battlegrounds, and out-of-band Realm Services.
+Each **Realm** supports **~2,000–5,000+ concurrent players** via an Auth/Edge Coordinator, static Zone Servers for seamless continents, ephemeral Instance Servers for dungeons/raids/battlegrounds, and out-of-band Realm Services.
 
 ```mermaid
 flowchart TB
     subgraph Clients["Native Desktop Clients (macOS / Windows / Linux)"]
-        C1["Bevy Client\n(Render + avian3d CSP)"]
-        C2["Bevy Client\n(Render + avian3d CSP)"]
+        C1["Bevy Client\n(Render + lightyear CSP/Interp + avian3d)"]
+        C2["Bevy Client\n(Render + lightyear CSP/Interp + avian3d)"]
     end
 
-    subgraph Edge["Edge Tier"]
-        GW["Gateway Fleet\n(QUIC / quinn Termination,\nAuth Token Check, Session Routing)"]
+    subgraph Edge["Auth & Routing Tier"]
+        AUTH["Auth & Character Service\n(Login, Char Select, Signed Handoff Tokens)"]
+        COORD["Zone & Instance Coordinator\n(Registry, Routing, Ownership Fencing)"]
     end
 
     subgraph RealmServices["Realm Services (Out-of-Band)"]
-        AUTH["Auth & Character Service"]
-        SOCIAL["Social Service\n(Chat, Party, Guild, Mail, AH)"]
-        COORD["Zone & Instance Coordinator\n(Registry, Routing, Fencing)"]
+        SOCIAL["Social & Economy Service\n(Chat, Party, Guild, Mail, AH)"]
     end
 
-    subgraph Simulation["Simulation Tier (Headless Bevy + avian3d)"]
-        subgraph Continent["Seamless Continent"]
-            ZA["Zone A Server\n(e.g. Forest)"]
-            ZB["Zone B Server\n(e.g. Plains)"]
-            ZA <-- "Border Ghost Sync &\nEntity Handoff" --> ZB
+    subgraph Simulation["Simulation Tier (Headless Bevy + lightyear + avian3d)"]
+        subgraph Continent["Seamless Continent (Static Zones)"]
+            ZA["Zone A Server\n(e.g. Capital City)"]
+            ZB["Zone B Server\n(e.g. Surrounding Forest)"]
+            ZA <-- "Border Ghost Sync &\nNon-Combat Corridor Handoff" --> ZB
         end
         INST1["Instance Server 1\n(Dungeon / Raid)"]
         INSTN["Instance Server N\n(Battleground)"]
     end
 
     subgraph Data["Data & Messaging Tier"]
-        BUS["Internal Message Bus\n(Redis/Valkey Streams or NATS)"]
+        BUS["Internal Message Bus\n(NATS or Redis/Valkey Streams)"]
         REDIS[("Redis / Valkey\n(Sessions, Presence, Leases)")]
         PG[("PostgreSQL\n(ACID Source of Truth)")]
     end
 
-    C1 -- "QUIC (Streams + Datagrams)" --> GW
-    C2 -- "QUIC (Streams + Datagrams)" --> GW
-
-    GW --> AUTH
-    GW --> SOCIAL
-    GW --> ZA
-    GW --> ZB
-    GW --> INST1
-    GW --> INSTN
+    C1 -- "Auth / Handoff Token" --> AUTH
+    C1 -- "lightyear (UDP/QUIC)" --> ZA
+    C2 -- "lightyear (UDP/QUIC)" --> ZB
+    C1 -. "Out-of-Band Social" .-> SOCIAL
 
     ZA <--> BUS
     ZB <--> BUS
@@ -74,131 +68,99 @@ flowchart TB
     ZB --> PG
     INST1 --> PG
     COORD --> REDIS
-    GW --> REDIS
+    AUTH --> REDIS
 ```
 
 ### Component Responsibilities
 
 | Component | Runtime | Responsibilities |
 | :--- | :--- | :--- |
-| **Desktop Client (`mmo-client`)** | Bevy 3D + `avian3d` + `quinn` | Rendering, audio, input capture, local movement prediction & reconciliation, remote entity interpolation, UI. Maintains **one** persistent QUIC connection to a Gateway. |
-| **Gateway (`mmo-gateway`)** | Async Rust (`tokio` + `quinn`) | TLS/QUIC termination, rate limiting, session validation, packet codec translation (if needed), transparent routing of client traffic to the player's current Zone/Instance server and Realm Services. |
-| **Zone Server (`mmo-zone`)** | Headless Bevy + `avian3d` | Authoritative simulation of one static open-world zone at fixed tick rate (30 Hz): movement, physics, spatial AOI culling, NPCs, combat, border ghost sync, and entity handoff. |
-| **Instance Server (`mmo-zone --mode=instance`)** | Headless Bevy + `avian3d` | Same binary/engine as Zone Server, spawned dynamically per dungeon/raid/battleground lifecycle; shut down when empty. |
-| **Auth & Character Service** | Async Rust + `mmo-storage` | Login, session token issuance, realm list, character creation/deletion/selection. |
-| **Social & Economy Services** | Async Rust + `mmo-storage` | Cross-zone systems that must outlive zone hops: whispers, global/guild/party chat, party/raid rosters, guild state, mail, auction house. |
-| **Zone & Instance Coordinator** | Async Rust + Redis/Valkey | Tracks zone ownership, active instance registry, monotonic fencing epochs for entity leases, and health/failover routing. |
+| **Desktop Client (`mmo-client`)** | Bevy 3D + `lightyear 0.31` + `avian3d` | Rendering, audio, input capture, local movement prediction & rollback reconciliation, remote entity interpolation, UI, and seamless Zone Server handoff via signed tokens. |
+| **Zone Server (`mmo-server`)** | Headless Bevy + `lightyear 0.31` + `avian3d` | Authoritative 30 Hz simulation of one static open-world zone: movement, spatial queries, dynamic priority AOI, NPCs, combat, border ghost sync, and entity handoff. |
+| **Instance Server (`mmo-server --mode=instance`)** | Headless Bevy + `lightyear 0.31` + `avian3d` | Same engine as Zone Server, spawned dynamically per dungeon/raid/battleground lifecycle; shut down when empty. |
+| **Auth & Character Service** | Async Rust + `mmo-storage` | Login, character creation/selection, and issuance of signed short-lived `lightyear` connection/handoff tokens pointing clients at the right Zone or Instance Server. |
+| **Social & Economy Services** | Async Rust + `mmo-storage` | Cross-zone systems kept completely off the 30 Hz zone tick: whispers, global/guild/party chat, party/raid rosters, guilds, mail, and Auction House. |
+| **Zone & Instance Coordinator** | Async Rust + Redis/Valkey | Zone/instance registry, health checks, monotonic `OwnershipEpoch` fencing leases, and handoff token brokering. |
 
 ---
 
-## 3. Distributed Zone Mechanics
+## 3. Distributed Zone Mechanics & Crowded Capital Cities
 
-Static zones are partitioned along **natural geographic chokepoints** (mountain passes, bridges, rivers, city gates) so cross-border traffic and combat interactions stay minimal.
+### Static Zone Borders (No Cross-Border Combat)
+Static zones are partitioned along **narrow non-combat geographic chokepoints** (mountain passes, city gates, bridges, transition corridors).
 
-### Core Invariants
-- **Single Authority:** At any instant, every entity has **exactly one** authoritative Zone Server holding a monotonically increasing `OwnershipEpoch` (fencing token). Two zones never simultaneously simulate physics or mutate persistence for the same character.
-- **Border Overlap Band (Ghost Entities):** Each zone defines an outer border margin (e.g., 60m). Entities inside the band are replicated as read-only **ghost entities** (transform, velocity, facing, visual state) to the adjacent zone so players approaching a border see neighbors seamlessly before crossing.
-- **Hysteresis Handoff:** Ownership transfer triggers only after a player crosses the geometric boundary by a hysteresis buffer (e.g., +8m), preventing ping-pong handoffs when strafing along a zone line.
+- **Single Authority:** Every entity has **exactly one** authoritative Zone Server holding a monotonically increasing `OwnershipEpoch` (fencing token).
+- **No Cross-Border Combat:** Combat, spell casting, and NPC aggro never cross a zone boundary. Open-world NPCs leash before leaving their home zone. This eliminates distributed combat locking while keeping exploration seamless.
+- **Border Ghost Entities & Hysteresis Handoff:**
+  - Entities inside the border overlap band (e.g., 50m) are published as read-only ghost transforms over the internal bus (NATS/Redis) so the neighboring Zone Server spawns lightweight proxy entities into its `lightyear` visibility stream.
+  - Crossing the border + hysteresis buffer (+8m) triggers an atomic handoff: Zone A persists/hands off entity state with `epoch + 1` to Zone B, Zone B spawns the authoritative entity, and the client receives a signed `ZoneHandoff` message to switch its `lightyear` connection cleanly to Zone B.
+- **Dungeons & Continents (Portal Handoff):** Entering an instance or crossing continents uses an explicit atomic portal transfer with a loading screen.
 
-### Seamless Handoff Sequence
-
-```mermaid
-sequenceDiagram
-    participant C as Client
-    participant GW as Gateway
-    participant ZA as Zone A (Old Authority)
-    participant ZB as Zone B (New Authority)
-
-    Note over ZA,ZB: Player approaches border; ZA streams read-only ghost to ZB
-    Note over ZA: Player crosses border + 8m hysteresis
-    ZA->>ZB: HandoffRequest(EntitySnapshot, epoch+1)
-    ZB->>ZB: Spawn authoritative entity, take ownership
-    ZB-->>ZA: HandoffAck(entity_id, epoch+1)
-    ZA->>GW: UpdateRoute(session_id -> Zone B, epoch+1)
-    ZA->>ZA: Convert local entity to read-only ghost
-    GW->>ZB: Forward subsequent client InputFrames
-    ZB-->>GW: Authoritative WorldSnapshots
-    GW-->>C: Seamless snapshots (no disconnect / no load screen)
-```
-
-### Cross-Border Edge Cases
-- **NPCs & Leashing:** Open-world NPCs leash before leaving their home zone's extended border; they never migrate authority across zones.
-- **Dungeons & Continents (Portal Handoff):** Entering an instance or crossing between continents uses an explicit atomic **portal transfer** (save/freeze → spawn in target → client loading screen → resume) rather than live border ghosting.
-- **Crash Isolation:** If Zone B restarts, the Gateway holds or gracefully informs only players in Zone B; players in Zone A and instances continue unaffected.
+### Scaling Crowded Capital Cities Without Layering
+To keep all realm players in **one unified world** (zero layering) while supporting 300–600+ concurrent players in a major capital city:
+1. **Dynamic Priority & Rate-Decaying AOI:** Tier `lightyear` replication frequency by distance, movement, and social priority (party/target = 30 Hz; nearby moving <25m = 10–15 Hz; distant/idle = 2–5 Hz or change-only; cap closest visible players per client at ~80–120, always including party/guild).
+2. **Idle Character Physics Sleep:** Grounded characters with zero velocity and neutral input skip all `avian3d` spatial queries—cutting city physics CPU by ~70–80%.
+3. **Dedicated Capital City Zone Server:** Major cities run on dedicated Zone Server processes isolated from surrounding quest zones.
+4. **Out-of-Band Services:** Chat, Auction House, Mail, Guilds, and Bank run outside the 30 Hz simulation loop.
+5. **Sanctuary Rules & District Layout:** Non-combat city rules skip combat/LOS overhead, while spreading Bank/AH/Trainers/Portals across districts reduces single-point visual density.
 
 ---
 
 ## 4. Cargo Workspace & Crate Architecture
 
-To keep build times fast, enforce architectural boundaries at compile time, and support headless servers without pulling in rendering dependencies, the repository is structured as a single Cargo workspace:
-
 ```text
 mmo/
-├── Cargo.toml                  # Workspace root + shared dependency versions
+├── Cargo.toml                      # Workspace root + shared dependency versions
 ├── crates/
-│   ├── mmo-protocol/           # Wire messages, IDs (EntityId, ZoneId, SessionId), Codec trait + JsonCodec
-│   ├── mmo-sim/                # Shared headless Bevy + avian3d physics, character controller, terrain, tick math
-│   ├── mmo-net/                # QUIC (quinn) transport abstraction (reliable streams + unreliable datagrams)
-│   ├── mmo-storage/            # Repository traits (CharacterStore, AccountStore), InMemory & SQLite (PoC) -> Postgres
-│   ├── mmo-server/             # Headless Zone/World server binary (PoC single-node -> Zone & Instance Server)
-│   ├── mmo-gateway/            # (Phase 6+) Edge QUIC proxy & session router to Zone/Instance servers
-│   └── mmo-client/             # Native desktop Bevy 3D client (rendering, camera, CSP/reconciliation, interpolation)
+│   ├── mmo-protocol/               # Shared lightyear protocol: IDs, replicated components, inputs, channels
+│   ├── mmo-sim/                    # Shared headless Bevy + minimal avian3d spatial queries, terrain, 30 Hz controller
+│   ├── mmo-storage/                # (Phase 4+) Async repository traits: InMemory / SQLite (PoC) -> PostgreSQL
+│   ├── mmo-server/                 # Headless Bevy + lightyear Zone/Instance server binary (NO render/winit)
+│   └── mmo-client/                 # Native desktop Bevy 3D + lightyear client (macOS, Windows, Linux)
 └── docs/
-    ├── ARCHITECTURE.md         # This document
-    ├── NETWORK_PROTOCOL.md     # QUIC channels, JSON schemas, future binary codec, AOI
-    ├── SIMULATION_AND_PHYSICS.md # Fixed timestep, avian3d controller, CSP, reconciliation, interpolation
-    ├── PERSISTENCE_AND_SERVICES.md # Storage traits, SQLite -> PostgreSQL, Redis/Valkey, fencing
-    └── topology-options/       # Archived decision analysis for server topology
+    ├── ARCHITECTURE.md             # This document
+    ├── NETWORK_PROTOCOL.md         # lightyear 0.31 transport, replication, AOI, and zone handoff spec
+    ├── SIMULATION_AND_PHYSICS.md   # Minimal avian3d spatial queries, terrain, CSP, rollback & interpolation
+    ├── PERSISTENCE_AND_SERVICES.md # mmo-storage traits, SQLite -> PostgreSQL, Redis/Valkey, fencing
+    ├── topology-options/           # Archived Option 1-4 topology analysis
+    └── sim-scheduling-options/     # Archived MmoSimPlugin scheduling evaluation (Accepted: Option A SimSet)
 ```
 
 ### Strict Dependency Rules
 
 ```mermaid
 flowchart BT
-    PROTO["mmo-protocol\n(pure data + serde + Codec)"]
-    SIM["mmo-sim\n(bevy minimal + avian3d)"]
-    NET["mmo-net\n(quinn + tokio)"]
+    PROTO["mmo-protocol\n(IDs + lightyear protocol types)"]
+    SIM["mmo-sim\n(headless Bevy + minimal avian3d)"]
     STORE["mmo-storage\n(traits + sqlite/pg)"]
-    SRV["mmo-server\n(headless Bevy bin)"]
-    GW["mmo-gateway\n(async proxy bin)"]
-    CLI["mmo-client\n(Bevy 3D render bin)"]
+    SRV["mmo-server\n(headless Bevy + lightyear server)"]
+    CLI["mmo-client\n(Bevy 3D + lightyear client)"]
 
     SIM --> PROTO
-    NET --> PROTO
     STORE --> PROTO
     SRV --> SIM
-    SRV --> NET
     SRV --> STORE
-    GW --> NET
     CLI --> SIM
-    CLI --> NET
 ```
 
-- `mmo-protocol` has **no** Bevy, `avian3d`, `quinn`, or database dependencies (only lightweight math/types + `serde`).
-- `mmo-sim` depends only on headless Bevy (`default-features = false` + minimal ECS/transform/time plugins) and `avian3d`—**never** rendering, windowing, audio, or networking.
-- `mmo-client` and `mmo-server` never depend on each other; they communicate exclusively through `mmo-protocol` + `mmo-net` and share gameplay rules via `mmo-sim`.
+- `mmo-sim` and `mmo-server` **never** pull in `bevy_render`, `bevy_winit`, or GPU dependencies.
+- `mmo-client` and `mmo-server` never depend on each other; they share wire types via `mmo-protocol` and physics/terrain logic via `mmo-sim`.
 
 ---
 
 ## 5. Evolutionary Path: PoC to Production
 
-The architecture is intentionally designed so the **initial PoC** requires minimal infrastructure while exercising the exact core patterns needed at full scale:
-
-| Layer | Phase 1–4 (Tech PoC) | Phase 5–6 (MMO Foundation) | Phase 7+ (Production Realm) |
+| Layer | Phase 1–3 (Tech PoC) | Phase 4–5 (MMO Foundation) | Phase 6+ (Production Realm) |
 | :--- | :--- | :--- | :--- |
-| **Topology** | 1 `mmo-server` (single `ZoneId(1)`) + N `mmo-client`s | `mmo-gateway` + 2 `mmo-server` zones with border handoff | Gateway fleet + N Zone Servers + dynamic Instance Servers |
-| **Transport** | QUIC (`quinn`) with self-signed dev cert | QUIC (`quinn`) with Gateway termination | QUIC (`quinn`) with CA TLS certs + DDoS/rate-limit edge |
-| **Wire Codec** | `JsonCodec` (`serde_json`, human-readable) | `JsonCodec` + protocol versioning & metrics | Binary delta codec (`postcard`/bit-packed quantized state) |
-| **Simulation** | Shared `mmo-sim` (`avian3d` 30 Hz fixed tick, geometric shapes, simple heightfield) | + 2D Grid Spatial AOI + headless bot load harness | + Classic WoW combat/GCD/auras, NPC AI, navmesh/assets |
+| **Topology** | 1 `mmo-server` (`ZoneId(1)`) + N `mmo-client`s | Coordinator + 2 `mmo-server` zones with border corridor handoff | Auth/Coordinator + N Zone Servers + dynamic Instance Servers |
+| **Networking** | `lightyear 0.31` (binary delta replication, CSP/rollback, interpolation, `LinkConditioner`) | + 2D spatial grid & dynamic priority/rate-decaying AOI | + Signed production tokens, TLS/QUIC edge hardening, NATS/Redis bus |
+| **Simulation** | Shared `mmo-sim` (minimal `avian3d` spatial queries, 30 Hz tick, idle sleep, geometric shapes) | + 100+ headless bot load benchmark | + Classic WoW combat/GCD/auras, NPC AI, baked terrain/WMO assets |
 | **Persistence** | Ephemeral in-memory | `mmo-storage` trait + SQLite persistence across reconnects | PostgreSQL ACID store + async outbox + Redis/Valkey |
 
 ---
 
-## 6. Cross-Cutting Concerns
-
-- **Security & Anti-Cheat:** Never trust client transforms. Clients send intentions (`InputFrame`: move axes, yaw, jump, flags); the server simulates velocity/position in `avian3d`. All QUIC connections are TLS-encrypted by default. Rate-limit per-connection datagrams and stream allocations at the edge.
-- **Observability:** Structured logging via `tracing` across all binaries. Every Zone Server exports core loop metrics: fixed-tick duration (p50/p95/p99), `avian3d` step time, active entity count, ghost count, and outgoing bytes/sec per client.
-- **Deep-Dive Specifications:**
-  - [NETWORK_PROTOCOL.md](./NETWORK_PROTOCOL.md) — QUIC framing, JSON message schemas, codec evolution, and spatial AOI
-  - [SIMULATION_AND_PHYSICS.md](./SIMULATION_AND_PHYSICS.md) — `avian3d` character controller, terrain sharing, CSP, reconciliation, and interpolation
-  - [PERSISTENCE_AND_SERVICES.md](./PERSISTENCE_AND_SERVICES.md) — `mmo-storage` traits, SQLite → PostgreSQL migration, and fencing tokens
+## 6. Deep-Dive Specifications
+- [NETWORK_PROTOCOL.md](./NETWORK_PROTOCOL.md) — `lightyear 0.31` channels, replicated components, AOI priority budgeting, and zone handoff
+- [SIMULATION_AND_PHYSICS.md](./SIMULATION_AND_PHYSICS.md) — Minimal `avian3d` spatial queries, kinematic capsule controller, CSP/rollback, and interpolation
+- [PERSISTENCE_AND_SERVICES.md](./PERSISTENCE_AND_SERVICES.md) — `mmo-storage` traits, SQLite → PostgreSQL migration, and `OwnershipEpoch` fencing
+- [sim-scheduling-options/README.md](./sim-scheduling-options/README.md) — `MmoSimPlugin` scheduling options (Accepted: Option A `SimSet`, ADR-013)

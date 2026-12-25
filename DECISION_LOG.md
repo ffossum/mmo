@@ -13,52 +13,77 @@ Concise log of major architectural decisions and non-obvious constraints so futu
 
 ### ADR-002: Realm-Based Distributed Zones + Dedicated Instance Servers (Option 3)
 - **Date:** 2026-12-24
-- **Status:** Accepted
-- **Decision:** Target a Realm-Based Distributed Zone topology (~2k–5k+ CCU per realm): stateless Gateway fleet, static Zone Servers partitioning continents along geographic chokepoints (with border ghost entities + hysteresis handoff), ephemeral Instance Servers for dungeons/raids, and out-of-band Auth/Social services. (See `docs/topology-options/` for evaluated alternatives.)
-- **Rationale:** Full server-authoritative `avian3d` physics bottlenecks a single-world monolith early. Static zones scale `avian3d` horizontally while preserving Classic WoW's seamless continents and tight-knit realm communities without the extreme complexity of dynamic spatial meshing.
-- **Constraint:** Include `ZoneId`, `SessionId`, and `OwnershipEpoch` abstractions from Phase 1 so the PoC evolves smoothly into Gateway + Multi-Zone without rewriting client networking.
+- **Status:** Accepted (refined by ADR-011)
+- **Decision:** Target a Realm-Based Distributed Zone topology (~2k–5k+ CCU per realm): edge routing / session handoff, static Zone Servers partitioning continents along geographic chokepoints (with border ghost entities + hysteresis handoff), ephemeral Instance Servers for dungeons/raids, and out-of-band Auth/Social services. (See `docs/topology-options/` for evaluated alternatives.)
+- **Rationale:** Static zones scale server-authoritative `avian3d` physics horizontally while preserving Classic WoW's seamless continents and tight-knit realm communities without the complexity of dynamic spatial meshing.
+- **Constraint:** Include `ZoneId`, `SessionId`, and `OwnershipEpoch` abstractions from Phase 1 so the PoC evolves smoothly into Multi-Zone without rewriting gameplay systems.
 
 ### ADR-003: Native Desktop Clients Only
 - **Date:** 2026-12-24
 - **Status:** Accepted
 - **Decision:** Target native desktop platforms (macOS, Windows, Linux) only; do not target Web/WASM browsers.
-- **Rationale:** Unlocks raw `quinn` QUIC UDP sockets, native multi-threading for Bevy + `avian3d`, and full desktop rendering without WebTransport/WASM constraints.
+- **Rationale:** Unlocks native UDP/QUIC networking, multi-threading for Bevy + `avian3d`, and full desktop rendering without WASM constraints.
 
-### ADR-004: QUIC (`quinn`) Transport with Reliable Streams + Unreliable Datagrams
+### ADR-004: Custom QUIC (`quinn`) Transport with Reliable Streams + Unreliable Datagrams
 - **Date:** 2026-12-24
-- **Status:** Accepted
-- **Decision:** Use QUIC via `quinn` (`0.11`) as the network transport from the PoC onward—reliable length-prefixed control streams for handshake/spawn/events and unreliable datagrams for `InputBundle` and `WorldSnapshot`.
-- **Rationale:** Built-in TLS 1.3 encryption, multiplexed streams, and unreliable datagrams eliminate TCP head-of-line blocking for real-time movement while keeping a single unified transport library.
-- **Constraint:** Keep unreliable datagram payloads `<= 1200` bytes; run `quinn` on an async `tokio` runtime bridged via bounded channels so I/O never stalls the 30 Hz Bevy tick.
+- **Status:** Superseded by ADR-010 (2026-12-25)
+- **Original Decision:** Build a custom `quinn` (`0.11`) transport crate (`mmo-net`).
+- **Why Superseded:** Replaced by `lightyear 0.31` to avoid reinventing low-level netcode and reach gameplay content faster without sacrificing technical quality.
 
 ### ADR-005: Swappable `Codec` Trait Starting with Human-Readable JSON (`JsonCodec`)
 - **Date:** 2026-12-24
-- **Status:** Accepted
-- **Decision:** Abstract wire serialization behind `mmo_protocol::Codec` and start with `JsonCodec` (`serde_json`) for the PoC; replace with a compact binary/delta codec in Phase 7.
-- **Rationale:** Human-readable JSON makes debugging handshakes, snapshots, and prediction errors trivial during early development, while the `Codec` boundary keeps the future binary swap isolated to `mmo-protocol`.
-- **Constraint:** Never hardcode `serde_json` outside `mmo-protocol`.
+- **Status:** Superseded by ADR-010 (2026-12-25)
+- **Original Decision:** Use human-readable JSON over unreliable datagrams in the PoC and swap to binary later.
+- **Why Superseded:** JSON hits the 1200-byte datagram MTU limit at ~7–8 entities; adopting `lightyear 0.31` provides compact binary serialization, delta compression, and packet splitting out of the box.
 
 ### ADR-006: Server-Authoritative Movement with CSP, Reconciliation & Remote Interpolation on `avian3d`
 - **Date:** 2026-12-24
-- **Status:** Accepted
-- **Decision:** Use `avian3d` (`0.8`) in `mmo-sim` at a fixed `30 Hz` step for server-authoritative movement, with client-side prediction (CSP), rewind/replay reconciliation + visual smoothing, and 100 ms buffered remote entity interpolation. Implement characters as `RigidBody::Kinematic` capsules using `avian3d` `SpatialQuery` collide-and-slide against static `avian3d` terrain/obstacle colliders.
-- **Rationale:** Kinematic collide-and-slide on top of `avian3d`'s spatial queries delivers crisp Classic WoW movement feel (instant acceleration, slope limits, step-up, no player-pushing exploits) and fast, deterministic single-frame replay during reconciliation.
+- **Status:** Accepted (refined by ADR-010 and ADR-012)
+- **Decision:** Use `avian3d` (`0.8`) in `mmo-sim` at a fixed `30 Hz` step for server-authoritative movement, with client-side prediction (CSP), rollback/reconciliation with visual smoothing, and buffered remote entity interpolation. Implement characters as kinematic capsules using `avian3d` `SpatialQuery` collide-and-slide against static `avian3d` terrain/obstacle colliders.
+- **Rationale:** Kinematic collide-and-slide on `avian3d` spatial queries delivers crisp Classic WoW movement feel (instant acceleration, slope limits, step-up, no player-pushing exploits) and clean rollback replay.
 
 ### ADR-007: Trait-Abstracted Storage (`mmo-storage`), SQLite → PostgreSQL + Redis/Valkey
 - **Date:** 2026-12-24
 - **Status:** Accepted
-- **Decision:** Abstract all persistence behind async repository traits in `mmo-storage`. Start with `InMemoryStore` (Phase 1–4) and `SqliteStore` (Phase 5) for zero-infra local development, targeting PostgreSQL (ACID source of truth) + Redis/Valkey (sessions/presence/pubsub) in production.
+- **Decision:** Abstract all persistence behind async repository traits in `mmo-storage`. Start with `InMemoryStore` and `SqliteStore` for zero-infra local development, targeting PostgreSQL (ACID source of truth) + Redis/Valkey (sessions/presence/pubsub) in production.
 - **Constraint:** All character state writes must enforce monotonic `OwnershipEpoch` fencing to prevent split-brain overwrites or item duplication during zone handoffs.
 
 ### ADR-008: Custom Bevy ECS Replication & Spatial Interest Management
 - **Date:** 2026-12-24
-- **Status:** Accepted
-- **Decision:** Build a lightweight custom Bevy replication layer and 2D spatial grid AOI over `mmo-net` + `mmo-protocol` rather than adopting an all-in-one high-level networking crate (`lightyear` / `bevy_replicon`).
-- **Rationale:** Gives full control over human-readable JSON framing, MMO-specific AOI bandwidth budgets, Gateway multiplexing, and seamless cross-zone ghost/handoff protocols.
+- **Status:** Superseded by ADR-010 (2026-12-25)
+- **Original Decision:** Hand-roll Bevy ECS replication, CSP, reconciliation, and interpolation over `mmo-net`.
+- **Why Superseded:** Replaced by `lightyear 0.31` per ADR-010.
 
 ### ADR-009: Headless Bevy `0.20` / `avian3d 0.8` Feature Flags & Heightfield Grid Convention
 - **Date:** 2026-12-25
 - **Status:** Accepted
 - **Decision:** Configure `mmo-sim` and `mmo-server` with `bevy = { default-features = false, features = ["std"] }` and `avian3d = { default-features = false, features = ["3d", "parry-f32", "default-collider"] }`. In `WorldTerrainConfig::build_height_grid`, enforce square subdivision counts (`subdivisions_x == subdivisions_z`) and iterate outer over `X`, inner over `Z`.
-- **Rationale:** `avian3d 0.8` has no standalone `f32` feature (`parry-f32` selects `f32`), and `Collider::heightfield` flattens `Vec<Vec<f32>>` linearly into `parry3d`'s column-major `Array2` (`flat_index = iz + ix * nrows`). Keeping square subdivisions and outer-`X`/inner-`Z` layout guarantees exact geometric alignment between `sample_height(x, z)`, physics colliders, and future Phase 3 client terrain meshes.
-- **Constraint:** Headless `mmo-sim` tests must set `TimeUpdateStrategy::ManualDuration(fixed_step)` so `MinimalPlugins`'s `TimePlugin` advances deterministically by exactly 1 fixed tick per `app.update()`.
+- **Rationale:** `avian3d 0.8` has no standalone `f32` feature (`parry-f32` selects `f32`), and `Collider::heightfield` flattens `Vec<Vec<f32>>` linearly into `parry3d`'s column-major `Array2` (`flat_index = iz + ix * nrows`). Keeping square subdivisions and outer-`X`/inner-`Z` layout guarantees exact geometric alignment between `sample_height(x, z)`, physics colliders, and client terrain meshes.
+- **Constraint:** Headless `mmo-sim` tests must set `TimeUpdateStrategy::ManualDuration(fixed_step)` so `MinimalPlugins`'s `TimePlugin` advances by 1 fixed tick per `app.update()`.
+
+### ADR-010: Adopt `lightyear 0.31` for Client ↔ Zone Networking, CSP, Reconciliation, Interpolation & AOI
+- **Date:** 2026-12-25
+- **Status:** Accepted
+- **Decision:** Use **`lightyear 0.31`** (compatible with Bevy `0.20` and headless `MinimalPlugins` servers) for Client ↔ Zone Server transport, binary delta replication, client-side prediction, rollback/reconciliation with visual correction, remote entity interpolation, spatial visibility/AOI filtering, bandwidth prioritization, and `LinkConditioner` network simulation. Keep Auth, Persistence (`mmo-storage`), Social/Economy services, and Zone-to-Zone coordination cleanly decoupled outside `lightyear`.
+- **Rationale:** Avoids reinventing subtle low-level netcode (tick drift, jitter buffering, rollback replay, delta compression, MTU splitting) so engineering effort reaches gameplay content much faster while maintaining production-grade networking quality.
+- **Constraint:** Keep `mmo-server` strictly headless (`bevy_render` and `bevy_winit` must remain excluded from `cargo tree -p mmo-server`). Zone crossings in Phase 5+ use signed handoff tokens to switch client `lightyear` connections cleanly across Zone Servers, with read-only border ghosts synced Zone ↔ Zone via internal messaging.
+
+### ADR-011: No Cross-Border Combat, No Zone Layering & Crowded Capital City Scaling
+- **Date:** 2026-12-25
+- **Status:** Accepted
+- **Decision:**
+  1. **No cross-border combat:** Static zone borders are placed along narrow non-combat transition corridors/chokepoints; combat, spells, and NPC aggro stay strictly within a single authoritative zone.
+  2. **No zone layering/sharding of the same realm:** All players on a realm share one unified world to preserve authentic Classic WoW community feel.
+  3. **Crowded capital city scaling:** Handle 300–600+ players in a single capital city via (a) dynamic priority & rate-decaying AOI (distance/movement/social tiers + visible entity cap), (b) idle character physics sleep, (c) dedicated city Zone Server, (d) out-of-band Chat/AH/Mail/Guild/Bank services, (e) sanctuary non-combat rules, and (f) district-spread city layout.
+
+### ADR-012: Minimal `avian3d` Plugin Subset & Pragmatic Portability (No Cross-Platform Bitwise Determinism)
+- **Date:** 2026-12-25
+- **Status:** Accepted
+- **Decision:** Register only the minimal `avian3d` spatial-query plugin subset in `MmoSimPlugin` (`PhysicsSchedulePlugin`, `ColliderHierarchyPlugin`, `ColliderTransformPlugin`, `ColliderBackendPlugin`, `ColliderTreePlugin`, `SpatialQueryPlugin`, `PhysicsTransformPlugin`), omitting dynamic solver/joint/force/narrowphase plugins until dynamic bodies are needed. Cache the character capsule `Collider` via `OnceLock` and skip spatial queries for idle grounded characters. Do not aim for cross-platform bitwise determinism (rely on tolerant reconciliation smoothing instead); develop/compile targeting local macOS for now while strictly avoiding platform-specific crates or OS APIs so Linux/Windows builds stay clean later.
+
+### ADR-013: Shared `SimSet` Stages (`Input` → `Step` → `PostStep`) in `MmoSimPlugin`
+- **Date:** 2026-12-25
+- **Status:** Accepted
+- **Decision:** Adopt Option A ([docs/sim-scheduling-options/option-a-sim-sets.md](./docs/sim-scheduling-options/option-a-sim-sets.md)): `MmoSimPlugin` configures `(SimSet::Input, SimSet::Step, SimSet::PostStep).chain()` in `FixedUpdate`, running `step_characters_system` in `SimSet::Step` and `advance_sim_tick` in `SimSet::PostStep`.
+- **Rationale:** Aligns directly with `lightyear 0.31`'s `FixedUpdate` rollback schedule so server and predicted client entities execute the exact same movement pipeline without boilerplate duplication.
+- **Constraint:** Remote `Interpolated` entities on `mmo-client` must never carry `PendingInput` so `SimSet::Step` only steps simulated/predicted characters.
