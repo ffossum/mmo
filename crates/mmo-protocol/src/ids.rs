@@ -1,5 +1,6 @@
 use std::fmt;
 
+use bevy::prelude::Reflect;
 use serde::{Deserialize, Serialize};
 
 macro_rules! define_id {
@@ -16,6 +17,7 @@ macro_rules! define_id {
             Hash,
             Serialize,
             Deserialize,
+            Reflect,
         )]
         #[serde(transparent)]
         pub struct $name(pub $inner);

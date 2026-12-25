@@ -58,7 +58,6 @@ fn idle_grounded_character_sleeps_and_rotates_yaw() {
         &mut app,
         entity,
         &[InputCommand {
-            seq: 1,
             yaw: 1.25,
             ..Default::default()
         }],
@@ -88,12 +87,7 @@ fn character_falls_and_lands_on_terrain_heightfield() {
     };
     let entity = spawn_test_character(&mut app, start);
 
-    let idle: Vec<InputCommand> = (1..=60)
-        .map(|seq| InputCommand {
-            seq,
-            ..Default::default()
-        })
-        .collect();
+    let idle = vec![InputCommand::default(); 60];
     step_fixed_ticks(&mut app, entity, &idle);
 
     let final_state = *app.world().get::<CharacterState>(entity).unwrap();
@@ -113,15 +107,15 @@ fn character_stops_at_blocking_wall_and_steps_up_low_ledge() {
     // 1. Run east (+X) toward the wall centered at x = 9.0 (face at x = 8.0).
     let start_east = CharacterState::standing_at(5.0, 0.0, 0.0, -std::f32::consts::FRAC_PI_2);
     let ent_wall = spawn_test_character(&mut app, start_east);
-    let run_east: Vec<InputCommand> = (1..=60)
-        .map(|seq| InputCommand {
-            seq,
+    let run_east = vec![
+        InputCommand {
             move_forward: 1.0,
             move_right: 0.0,
             yaw: -std::f32::consts::FRAC_PI_2,
             jump: false,
-        })
-        .collect();
+        };
+        60
+    ];
     step_fixed_ticks(&mut app, ent_wall, &run_east);
 
     let wall_state = *app.world().get::<CharacterState>(ent_wall).unwrap();
@@ -140,15 +134,15 @@ fn character_stops_at_blocking_wall_and_steps_up_low_ledge() {
     // 12 ticks at 7.0 m/s = 2.8m travel -> lands cleanly on top of the ledge around x = -5.8.
     let start_west = CharacterState::standing_at(-3.0, 0.0, 0.0, std::f32::consts::FRAC_PI_2);
     let ent_step = spawn_test_character(&mut app, start_west);
-    let run_west: Vec<InputCommand> = (1..=12)
-        .map(|seq| InputCommand {
-            seq,
+    let run_west = vec![
+        InputCommand {
             move_forward: 1.0,
             move_right: 0.0,
             yaw: std::f32::consts::FRAC_PI_2,
             jump: false,
-        })
-        .collect();
+        };
+        12
+    ];
     step_fixed_ticks(&mut app, ent_step, &run_west);
 
     let step_state = *app.world().get::<CharacterState>(ent_step).unwrap();
@@ -175,7 +169,6 @@ fn character_jumps_and_lands_cleanly() {
         &mut app,
         entity,
         &[InputCommand {
-            seq: 1,
             jump: true,
             ..Default::default()
         }],
@@ -189,15 +182,8 @@ fn character_jumps_and_lands_cleanly() {
     assert!(after_jump.position.y > start.position.y + 0.1);
 
     let mut max_y = after_jump.position.y;
-    for seq in 2..=40u64 {
-        step_fixed_ticks(
-            &mut app,
-            entity,
-            &[InputCommand {
-                seq,
-                ..Default::default()
-            }],
-        );
+    for _ in 2..=40u64 {
+        step_fixed_ticks(&mut app, entity, &[InputCommand::default()]);
         let st = *app.world().get::<CharacterState>(entity).unwrap();
         max_y = max_y.max(st.position.y);
     }
@@ -225,15 +211,15 @@ fn character_climbs_walkable_terrain_slopes() {
     let entity = spawn_test_character(&mut app, start);
 
     // Run for 3 seconds (90 ticks = ~21m) across hilly terrain.
-    let run_hills: Vec<InputCommand> = (1..=90)
-        .map(|seq| InputCommand {
-            seq,
+    let run_hills = vec![
+        InputCommand {
             move_forward: 1.0,
             move_right: 0.0,
             yaw: std::f32::consts::PI,
             jump: false,
-        })
-        .collect();
+        };
+        90
+    ];
     step_fixed_ticks(&mut app, entity, &run_hills);
 
     let final_state = *app.world().get::<CharacterState>(entity).unwrap();
@@ -273,7 +259,6 @@ fn sim_set_ordering_executes_input_before_step_and_post_step() {
         (|mut q: Query<&mut PendingInput>| {
             for mut input in &mut q {
                 input.0 = InputCommand {
-                    seq: 1,
                     move_forward: 1.0,
                     ..Default::default()
                 };

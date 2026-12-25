@@ -4,7 +4,7 @@ pub mod terrain;
 use avian3d::collider_tree::ColliderTreeSystems;
 use avian3d::prelude::*;
 use bevy::prelude::*;
-use mmo_protocol::Tick;
+use mmo_protocol::{Tick, sim_tick_duration};
 
 pub use movement::{
     BACKPEDAL_MULTIPLIER, CHARACTER_CYLINDER_LENGTH, CHARACTER_HALF_HEIGHT, CHARACTER_RADIUS,
@@ -75,7 +75,7 @@ impl Plugin for MmoSimPlugin {
             PhysicsSchedule,
             ColliderTreeSystems::EndOptimize.in_set(PhysicsStepSystems::Solver),
         )
-        .insert_resource(Time::<Fixed>::from_hz(f64::from(SIM_TICK_RATE_HZ)))
+        .insert_resource(Time::<Fixed>::from_duration(sim_tick_duration()))
         .insert_resource(WorldTerrainConfig::new(self.world_seed))
         .insert_resource(SimTick::default())
         .configure_sets(

@@ -6,5 +6,15 @@ license.workspace = true
 
 [dependencies]
 bevy.workspace = true
-mmo-protocol.workspace = true
+lightyear = { workspace = true, default-features = false, features = [
+    "std",
+    "client",
+    "replication",
+    "prediction",
+    "interpolation",
+    "input_native",
+    "netcode",
+    "udp",
+] }
+mmo-protocol = { workspace = true, features = ["client"] }
 mmo-sim.workspace = true

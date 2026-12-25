@@ -87,3 +87,12 @@ Concise log of major architectural decisions and non-obvious constraints so futu
 - **Decision:** Adopt Option A ([docs/sim-scheduling-options/option-a-sim-sets.md](./docs/sim-scheduling-options/option-a-sim-sets.md)): `MmoSimPlugin` configures `(SimSet::Input, SimSet::Step, SimSet::PostStep).chain()` in `FixedUpdate`, running `step_characters_system` in `SimSet::Step` and `advance_sim_tick` in `SimSet::PostStep`.
 - **Rationale:** Aligns directly with `lightyear 0.31`'s `FixedUpdate` rollback schedule so server and predicted client entities execute the exact same movement pipeline without boilerplate duplication.
 - **Constraint:** Remote `Interpolated` entities on `mmo-client` must never carry `PendingInput` so `SimSet::Step` only steps simulated/predicted characters.
+
+### ADR-014: `lightyear 0.31` Integration Invariants (Headless `StatesPlugin`, Client `PredictionManager`, Feature Split)
+- **Date:** 2026-12-25
+- **Status:** Accepted
+- **Decision:**
+  1. Headless `MinimalPlugins` apps using `lightyear 0.31` (`bevy_replicon 0.45`) must include `bevy::state::app::StatesPlugin` (enabled via `bevy/bevy_state`, strictly headless).
+  2. Client apps must explicitly call `app.init_resource::<PredictionManager>()` to opt into `lightyear`'s prediction history & rollback pipeline (without it, rollback silently does not run).
+  3. `mmo-protocol` exposes `client` and `server` pass-through features (`lightyear/client`, `lightyear/server`) so production `mmo-server` compiles server-only while dev-dependencies can run both client and server in headless integration tests.
+  4. `CharacterState`, `NetEntityId`, `PlayerAppearance`, and `sim_tick_duration()` live in `mmo-protocol` (re-exported by `mmo-sim`) so replication registration has zero circular dependencies and `mmo-sim` / `lightyear` share the exact 30 Hz `Duration`.

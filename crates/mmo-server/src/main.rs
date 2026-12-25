@@ -1,9 +1,9 @@
-use std::time::Duration;
+use std::net::SocketAddr;
 
 use bevy::app::ScheduleRunnerPlugin;
 use bevy::prelude::*;
-use mmo_protocol::ZoneId;
-use mmo_sim::{DEFAULT_WORLD_SEED, MmoSimPlugin, SIM_DT};
+use mmo_protocol::sim_tick_duration;
+use mmo_server::{MmoServerConfig, MmoServerPlugin};
 
 fn main() {
     tracing_subscriber::fmt()
@@ -13,15 +13,17 @@ fn main() {
         )
         .init();
 
-    let zone_id = ZoneId::new(1);
-    tracing::info!(%zone_id, seed = DEFAULT_WORLD_SEED, "booting headless mmo-server");
+    let mut config = MmoServerConfig::default();
+    if let Ok(addr_str) = std::env::var("MMO_BIND_ADDR")
+        && let Ok(parsed) = addr_str.parse::<SocketAddr>()
+    {
+        config.bind_addr = parsed;
+    }
 
     App::new()
         .add_plugins((
-            MinimalPlugins.set(ScheduleRunnerPlugin::run_loop(Duration::from_secs_f32(
-                SIM_DT,
-            ))),
-            MmoSimPlugin::default(),
+            MinimalPlugins.set(ScheduleRunnerPlugin::run_loop(sim_tick_duration())),
+            MmoServerPlugin { config },
         ))
         .run();
 }

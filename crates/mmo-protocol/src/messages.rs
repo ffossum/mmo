@@ -1,62 +1,61 @@
+use std::time::Duration;
+
+use bevy::ecs::entity::{EntityMapper, MapEntities};
+use bevy::prelude::Reflect;
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{EntityId, SessionId, Tick, ZoneId};
+use crate::ids::{EntityId, SessionId, ZoneId};
 
 pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_ID: u64 = 0x4D4D_4F5F_5631_0001;
 pub const DEFAULT_TICK_RATE_HZ: u16 = 30;
-pub const MAX_DATAGRAM_BYTES: usize = 1200;
-pub const MAX_CONTROL_FRAME_BYTES: usize = 64 * 1024;
+pub const DEFAULT_SERVER_PORT: u16 = 5000;
 
-/// Reliable Client -> Server control stream messages.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type")]
-pub enum ControlClientMsg {
-    ClientHello {
-        protocol_version: u32,
-        codec: String,
-        display_name: String,
-    },
-    ClientGoodbye {
-        reason: String,
-    },
+/// Development-only Netcode private key for local testing and PoC.
+/// Production deployments must issue per-session signed `ConnectToken`s from an Auth service.
+pub const DEV_PRIVATE_KEY: [u8; 32] = [
+    0x4D, 0x4D, 0x4F, 0x5F, 0x44, 0x45, 0x56, 0x5F, 0x4B, 0x45, 0x59, 0x5F, 0x44, 0x4F, 0x5F, 0x4E,
+    0x4F, 0x54, 0x5F, 0x55, 0x53, 0x45, 0x5F, 0x49, 0x4E, 0x5F, 0x50, 0x52, 0x4F, 0x44, 0x21, 0x21,
+];
+
+/// Exact shared fixed-tick duration used by `mmo-sim` and `lightyear` (`30 Hz`).
+#[must_use]
+pub fn sim_tick_duration() -> Duration {
+    Duration::from_secs_f64(1.0 / f64::from(DEFAULT_TICK_RATE_HZ))
 }
 
-/// Reliable Server -> Client control stream messages.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type")]
-pub enum ControlServerMsg {
-    ServerWelcome {
-        protocol_version: u32,
-        session_id: SessionId,
-        zone_id: ZoneId,
-        player_entity_id: EntityId,
-        server_tick: Tick,
-        tick_rate_hz: u16,
-        world_seed: u64,
-    },
-    EntitySpawn {
-        entity_id: EntityId,
-        zone_id: ZoneId,
-        archetype: String,
-        display_name: String,
-        color_rgba: [f32; 4],
-        position: [f32; 3],
-        yaw: f32,
-    },
-    EntityDespawn {
-        entity_id: EntityId,
-        reason: String,
-    },
+/// Reliable ordered channel for handshake, welcome metadata, and future zone handoff messages.
+pub struct ControlChannel;
+
+/// Reliable Client -> Server greeting sent immediately upon connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Reflect)]
+pub struct ClientHello {
+    pub protocol_version: u32,
+    pub display_name: String,
+}
+
+/// Reliable Server -> Client session welcome carrying initial zone & terrain metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Reflect)]
+pub struct ServerWelcome {
+    pub protocol_version: u32,
+    pub session_id: SessionId,
+    pub zone_id: ZoneId,
+    pub player_entity_id: EntityId,
+    pub tick_rate_hz: u16,
+    pub world_seed: u64,
 }
 
 /// Single fixed-tick movement intent sampled on the client and simulated on the server.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize, Reflect)]
 pub struct InputCommand {
-    pub seq: u64,
     pub move_forward: f32,
     pub move_right: f32,
     pub yaw: f32,
     pub jump: bool,
+}
+
+impl MapEntities for InputCommand {
+    fn map_entities<M: EntityMapper>(&mut self, _entity_mapper: &mut M) {}
 }
 
 impl InputCommand {
@@ -88,43 +87,10 @@ impl InputCommand {
         };
 
         Self {
-            seq: self.seq,
             move_forward: forward,
             move_right: right,
             yaw,
             jump: self.jump,
         }
     }
-}
-
-/// Unreliable Client -> Server datagrams.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type")]
-pub enum ClientDatagramMsg {
-    InputBundle {
-        client_tick: Tick,
-        commands: Vec<InputCommand>,
-    },
-}
-
-/// Authoritative per-entity kinematic state transmitted inside `WorldSnapshot`.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct EntitySnapshot {
-    pub entity_id: EntityId,
-    pub position: [f32; 3],
-    pub velocity: [f32; 3],
-    pub yaw: f32,
-    pub grounded: bool,
-}
-
-/// Unreliable Server -> Client datagrams.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type")]
-pub enum ServerDatagramMsg {
-    WorldSnapshot {
-        server_tick: Tick,
-        zone_id: ZoneId,
-        last_processed_input_seq: u64,
-        entities: Vec<EntitySnapshot>,
-    },
 }

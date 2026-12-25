@@ -1,0 +1,265 @@
+use std::net::{Ipv4Addr, SocketAddr};
+
+use bevy::prelude::*;
+use bevy::state::app::StatesPlugin;
+use lightyear::prelude::input::native::ActionState;
+use lightyear::prelude::server::*;
+use lightyear::prelude::*;
+use mmo_protocol::{
+    CharacterState, ClientHello, ControlChannel, DEFAULT_SERVER_PORT, DEFAULT_TICK_RATE_HZ,
+    DEV_PRIVATE_KEY, EntityId, InputCommand, MmoProtocolPlugin, NetEntityId, PROTOCOL_ID,
+    PROTOCOL_VERSION, PlayerAppearance, ServerWelcome, SessionId, ZoneId, sim_tick_duration,
+};
+use mmo_sim::{DEFAULT_WORLD_SEED, MmoSimPlugin, PendingInput, SimSet, WorldTerrainConfig};
+
+/// Configuration for a headless MMO Zone Server instance.
+#[derive(Resource, Debug, Clone)]
+pub struct MmoServerConfig {
+    pub zone_id: ZoneId,
+    pub world_seed: u64,
+    pub bind_addr: SocketAddr,
+    pub link_conditioner: Option<LinkConditionerConfig>,
+}
+
+impl Default for MmoServerConfig {
+    fn default() -> Self {
+        Self {
+            zone_id: ZoneId::new(1),
+            world_seed: DEFAULT_WORLD_SEED,
+            bind_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, DEFAULT_SERVER_PORT)),
+            link_conditioner: None,
+        }
+    }
+}
+
+/// Tracks the UDP socket address actually bound by the server (useful when binding to port 0).
+#[derive(Resource, Debug, Default, Clone, Copy)]
+pub struct ServerBoundAddr(pub Option<SocketAddr>);
+
+/// Marker component for the server's `NetcodeServer` / `ServerUdpIo` entity.
+#[derive(Component, Debug, Default)]
+pub struct ZoneServerEndpoint;
+
+/// Server-side counter allocating sequential `EntityId`s and `SessionId`s.
+#[derive(Resource, Debug)]
+struct ServerIdAllocator {
+    next_entity_id: u64,
+    next_session_id: u64,
+}
+
+impl Default for ServerIdAllocator {
+    fn default() -> Self {
+        Self {
+            next_entity_id: 1000,
+            next_session_id: 1,
+        }
+    }
+}
+
+impl ServerIdAllocator {
+    fn alloc_entity_id(&mut self) -> EntityId {
+        let id = EntityId::new(self.next_entity_id);
+        self.next_entity_id += 1;
+        id
+    }
+
+    fn alloc_session_id(&mut self) -> SessionId {
+        let id = SessionId::new(self.next_session_id);
+        self.next_session_id += 1;
+        id
+    }
+}
+
+/// Headless Zone Server plugin wiring `lightyear` server plugins, `MmoProtocolPlugin`, and `MmoSimPlugin`.
+#[derive(Debug, Default, Clone)]
+pub struct MmoServerPlugin {
+    pub config: MmoServerConfig,
+}
+
+impl Plugin for MmoServerPlugin {
+    fn build(&self, app: &mut App) {
+        let world_seed = self.config.world_seed;
+        if !app.is_plugin_added::<StatesPlugin>() {
+            app.add_plugins(StatesPlugin);
+        }
+        app.add_plugins(ServerPlugins {
+            tick_duration: sim_tick_duration(),
+        })
+        .add_plugins(MmoProtocolPlugin)
+        .add_plugins(MmoSimPlugin { world_seed })
+        .insert_resource(self.config.clone())
+        .init_resource::<ServerBoundAddr>()
+        .init_resource::<ServerIdAllocator>()
+        .add_systems(Startup, spawn_server_endpoint)
+        .add_systems(Update, (record_bound_addr, handle_client_hellos))
+        .add_systems(FixedUpdate, apply_network_inputs.in_set(SimSet::Input))
+        .add_observer(on_client_link_added)
+        .add_observer(on_client_connected);
+    }
+}
+
+fn spawn_server_endpoint(mut commands: Commands, config: Res<MmoServerConfig>) {
+    let netcode_config = NetcodeConfig {
+        protocol_id: PROTOCOL_ID,
+        private_key: DEV_PRIVATE_KEY,
+        ..default()
+    };
+
+    let server_entity = commands
+        .spawn((
+            ZoneServerEndpoint,
+            NetcodeServer::new(netcode_config),
+            LocalAddr(config.bind_addr),
+            ServerUdpIo,
+        ))
+        .id();
+
+    commands.trigger(Start {
+        entity: server_entity,
+    });
+    tracing::info!(
+        zone_id = %config.zone_id,
+        bind_addr = %config.bind_addr,
+        seed = config.world_seed,
+        "starting headless zone server endpoint"
+    );
+}
+
+fn record_bound_addr(
+    mut bound: ResMut<ServerBoundAddr>,
+    query: Query<&LocalAddr, (With<ZoneServerEndpoint>, With<Linked>)>,
+) {
+    if bound.0.is_none()
+        && let Ok(addr) = query.single()
+    {
+        bound.0 = Some(addr.0);
+    }
+}
+
+fn on_client_link_added(
+    trigger: On<Add<LinkOf>>,
+    mut commands: Commands,
+    config: Res<MmoServerConfig>,
+    mut links: Query<&mut Link>,
+) {
+    let link_entity = trigger.entity;
+    commands.entity(link_entity).insert(ReplicationSender);
+
+    if let Some(conditioner_cfg) = &config.link_conditioner
+        && let Ok(mut link) = links.get_mut(link_entity)
+    {
+        link.recv.conditioner = Some(RecvLinkConditioner::new(conditioner_cfg.clone()));
+    }
+}
+
+fn on_client_connected(
+    trigger: On<Add<Connected>>,
+    mut commands: Commands,
+    config: Res<MmoServerConfig>,
+    terrain: Res<WorldTerrainConfig>,
+    mut allocator: ResMut<ServerIdAllocator>,
+    mut clients: Query<(&RemoteId, Option<&mut MessageSender<ServerWelcome>>), With<LinkOf>>,
+) {
+    let link_entity = trigger.entity;
+    let Ok((remote_id, welcome_sender)) = clients.get_mut(link_entity) else {
+        return;
+    };
+
+    let peer_id = remote_id.0;
+    let entity_id = allocator.alloc_entity_id();
+    let session_id = allocator.alloc_session_id();
+
+    // Offset initial spawns slightly around the flat central plaza so players don't overlap.
+    let spawn_index = (session_id.raw().saturating_sub(1)) as f32;
+    let spawn_x = (spawn_index - 0.5) * 2.5;
+    let spawn_z = 0.0;
+    let ground_y = terrain.sample_height(spawn_x, spawn_z);
+    let initial_state = CharacterState::standing_at(spawn_x, ground_y, spawn_z, 0.0);
+
+    let color = player_palette_color(session_id.raw());
+    let appearance = PlayerAppearance {
+        display_name: format!("Player-{}", session_id.raw()),
+        archetype: "player_capsule".to_string(),
+        color_rgba: color,
+    };
+
+    let player_entity = commands
+        .spawn((
+            NetEntityId(entity_id),
+            appearance,
+            initial_state,
+            PendingInput::default(),
+            ActionState::<InputCommand>::default(),
+            Transform::from_translation(initial_state.position),
+            Replicate::to_clients(NetworkTarget::All),
+            PredictionTarget::to_clients(NetworkTarget::Single(peer_id)),
+            InterpolationTarget::to_clients(NetworkTarget::AllExceptSingle(peer_id)),
+            ControlledBy {
+                owner: link_entity,
+                lifetime: Lifetime::SessionBased,
+            },
+        ))
+        .id();
+
+    if let Some(mut sender) = welcome_sender {
+        sender.send::<ControlChannel>(ServerWelcome {
+            protocol_version: PROTOCOL_VERSION,
+            session_id,
+            zone_id: config.zone_id,
+            player_entity_id: entity_id,
+            tick_rate_hz: DEFAULT_TICK_RATE_HZ,
+            world_seed: config.world_seed,
+        });
+    }
+
+    tracing::info!(
+        %session_id,
+        %entity_id,
+        ?peer_id,
+        ?player_entity,
+        "client connected; spawned authoritative player"
+    );
+}
+
+fn handle_client_hellos(
+    mut receivers: Query<(Entity, &RemoteId, &mut MessageReceiver<ClientHello>), With<LinkOf>>,
+    mut players: Query<(&ControlledBy, &mut PlayerAppearance)>,
+) {
+    for (link_entity, remote_id, mut receiver) in &mut receivers {
+        for hello in receiver.receive() {
+            tracing::info!(
+                peer_id = ?remote_id.0,
+                protocol_version = hello.protocol_version,
+                display_name = %hello.display_name,
+                "received ClientHello"
+            );
+            if !hello.display_name.trim().is_empty() {
+                for (controlled_by, mut appearance) in &mut players {
+                    if controlled_by.owner == link_entity {
+                        appearance.display_name.clone_from(&hello.display_name);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Copies the latest `lightyear` client `ActionState<InputCommand>` into `mmo-sim`'s `PendingInput`
+/// inside `SimSet::Input` right before `SimSet::Step` runs `step_character`.
+fn apply_network_inputs(mut query: Query<(&ActionState<InputCommand>, &mut PendingInput)>) {
+    for (action_state, mut pending_input) in &mut query {
+        pending_input.0 = action_state.0;
+    }
+}
+
+fn player_palette_color(index: u64) -> [f32; 4] {
+    const PALETTE: [[f32; 4]; 6] = [
+        [0.20, 0.55, 0.95, 1.0],
+        [0.92, 0.35, 0.28, 1.0],
+        [0.25, 0.80, 0.45, 1.0],
+        [0.95, 0.75, 0.20, 1.0],
+        [0.72, 0.35, 0.90, 1.0],
+        [0.20, 0.80, 0.85, 1.0],
+    ];
+    PALETTE[(index as usize) % PALETTE.len()]
+}

@@ -2,15 +2,13 @@ use std::sync::OnceLock;
 
 use avian3d::prelude::*;
 use bevy::prelude::*;
-use mmo_protocol::{DEFAULT_TICK_RATE_HZ, EntityId, InputCommand};
+pub use mmo_protocol::{
+    CHARACTER_CYLINDER_LENGTH, CHARACTER_HALF_HEIGHT, CHARACTER_RADIUS, CharacterState,
+    DEFAULT_TICK_RATE_HZ, InputCommand, NetEntityId, SKIN_WIDTH,
+};
 
 pub const SIM_TICK_RATE_HZ: u16 = DEFAULT_TICK_RATE_HZ;
 pub const SIM_DT: f32 = 1.0 / (SIM_TICK_RATE_HZ as f32);
-
-/// Capsule geometry (`total_height = 1.0 + 2 * 0.4 = 1.8m`, center-to-feet = `0.9m`).
-pub const CHARACTER_RADIUS: f32 = 0.4;
-pub const CHARACTER_CYLINDER_LENGTH: f32 = 1.0;
-pub const CHARACTER_HALF_HEIGHT: f32 = CHARACTER_CYLINDER_LENGTH * 0.5 + CHARACTER_RADIUS;
 
 pub const RUN_SPEED: f32 = 7.0;
 pub const BACKPEDAL_MULTIPLIER: f32 = 0.65;
@@ -19,7 +17,6 @@ pub const JUMP_VELOCITY: f32 = 8.0;
 pub const GRAVITY: f32 = -24.0;
 pub const MAX_SLOPE_ANGLE_RAD: f32 = 45.0_f32.to_radians();
 pub const STEP_HEIGHT: f32 = 0.45;
-pub const SKIN_WIDTH: f32 = 0.02;
 pub const GROUND_PROBE_DISTANCE: f32 = 0.08;
 pub const MAX_SLIDE_ITERATIONS: usize = 4;
 
@@ -29,32 +26,6 @@ pub enum GameLayer {
     Default,
     WorldStatic,
     Player,
-}
-
-#[derive(Component, Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct NetEntityId(pub EntityId);
-
-/// Authoritative kinematic character state stepped identically on server and client.
-#[derive(Component, Debug, Clone, Copy, PartialEq)]
-pub struct CharacterState {
-    /// Capsule center in world space.
-    pub position: Vec3,
-    pub velocity: Vec3,
-    pub yaw: f32,
-    pub grounded: bool,
-}
-
-impl CharacterState {
-    /// Spawns a character with its feet resting cleanly at `ground_y`.
-    #[must_use]
-    pub fn standing_at(x: f32, ground_y: f32, z: f32, yaw: f32) -> Self {
-        Self {
-            position: Vec3::new(x, ground_y + CHARACTER_HALF_HEIGHT + SKIN_WIDTH, z),
-            velocity: Vec3::ZERO,
-            yaw,
-            grounded: true,
-        }
-    }
 }
 
 /// Latest movement input applied on the next `FixedUpdate` tick.

@@ -33,21 +33,20 @@ Sequential, verifiable engineering phases evolving from a clean Rust/Bevy techni
 
 ---
 
-## [ ] Phase 2: `lightyear 0.31` Networking, Shared Protocol & Headless Integration
+## [x] Phase 2: `lightyear 0.31` Networking, Shared Protocol & Headless Integration
 **Goal:** Integrate **`lightyear 0.31`** across `mmo-protocol`, `mmo-server`, and `mmo-client` for server-authoritative movement replication, client-side prediction (CSP), rollback reconciliation, and remote entity interpolation—verified end-to-end with headless integration tests and `LinkConditioner`.
 **Dependencies:** Phase 1 (uses `SimSet::Input` → `SimSet::Step` → `SimSet::PostStep` per ADR-013).
-**Key Deliverables:**
-- Add `lightyear 0.31` to workspace (`mmo-protocol`, headless `mmo-server`, `mmo-client`); remove superseded custom `JsonCodec` scaffolding where replaced by `lightyear` registration.
-- `crates/mmo-protocol`: shared `ProtocolPlugin` registering `CharacterState` (`Predicted` + `Correction` for local player, `Interpolated` for remote players), `NetEntityId`, `PlayerAppearance`, `InputCommand` inputs, and reliable `ControlChannel` (`ClientHello` / `ServerWelcome`).
-- `crates/mmo-server`: headless 30 Hz Bevy + `lightyear` server accepting clients, spawning authoritative capsule players on `WorldTerrainConfig`, processing inputs via `mmo-sim::step_character`, and replicating state.
-- Headless automated integration tests verifying:
-  - 2 clients connect over localhost, move/jump simultaneously, and observe each other's replicated state.
-  - Under `lightyear` `LinkConditioner` (**100 ms RTT ± 20 ms jitter + 5% packet loss**), predicted client state converges smoothly (`< 0.05m` after stopping) and forced server corrections reconcile cleanly.
-**Definition of Done:**
-- `cargo fmt --all -- --check`
-- `cargo clippy --workspace --all-targets -- -D warnings`
-- `cargo test --workspace` passes including localhost 2-client replication and `LinkConditioner` reconciliation tests.
-- `cargo tree -p mmo-server` confirms zero `bevy_render` or `bevy_winit` dependencies.
+**Completed Deliverables:**
+- Added `lightyear 0.31.0` (`netcode`, `udp`, `replication`, `prediction`, `interpolation`, `input_native`) across workspace; removed superseded custom `JsonCodec`.
+- `crates/mmo-protocol`: `MmoProtocolPlugin` registering `ControlChannel` (`ClientHello` / `ServerWelcome`), `InputPlugin<InputCommand>`, `NetEntityId`, `PlayerAppearance`, and `CharacterState` (`replicate().predict().with_rollback_condition(...)` + shortest-arc `lerp_character_state` interpolation).
+- `crates/mmo-server`: headless `MmoServerPlugin` (`StatesPlugin` + `ServerPlugins` + `MmoProtocolPlugin` + `MmoSimPlugin`), ephemeral/configured UDP binding, `NetcodeServer`, `Replicate`/`PredictionTarget`/`InterpolationTarget`/`ControlledBy`, and `ActionState` → `PendingInput` bridge in `SimSet::Input`.
+- `crates/mmo-client`: headless-safe `MmoClientNetPlugin` (`ClientPlugins` + `PredictionManager` + `MmoProtocolPlugin` + `MmoSimPlugin`) with `DesiredInput`, `LocalPlayerEntity`, `ReceivedWelcome`, `Predicted` input attachment, and `Interpolated` transform sync.
+- `crates/mmo-server/tests/networking.rs`: localhost 2-client movement/jump/replication integration test + `LinkConditioner` (100 ms RTT ± 20 ms jitter + 5% loss) convergence & forced-correction reconciliation test.
+**Definition of Done (Verified):**
+- `cargo fmt --all -- --check` — passed.
+- `cargo clippy --workspace --all-targets -- -D warnings` — passed (0 warnings).
+- `cargo test --workspace` — passed (`3/3` `mmo-protocol`, `6/6` `mmo-sim`, `2/2` `mmo-server` networking integration tests).
+- `cargo tree -p mmo-server` — verified zero `bevy_render` or `bevy_winit` dependencies.
 
 ---
 

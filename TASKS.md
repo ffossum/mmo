@@ -1,35 +1,38 @@
 # TASKS.md — Active Phase State
 
 ## Current Focus
-**Active Phase:** Phase 2 — `lightyear 0.31` Networking, Shared Protocol & Headless Integration (see [PLAN.md](./PLAN.md))
+**Active Phase:** Phase 3 — Playable 3D Geometric Client (PoC Milestone Complete) (see [PLAN.md](./PLAN.md))
 
 ## Checklist
 
-### 1. `MmoSimPlugin` Scheduling (Pre-Wiring)
-- [x] Adopted Option A (`SimSet::Input` → `SimSet::Step` → `SimSet::PostStep`, ADR-013) in `crates/mmo-sim/src/lib.rs` with unit test verification in `crates/mmo-sim/tests/simulation.rs`
+### 1. Procedural 3D Terrain & Obstacle Rendering (`crates/mmo-client/src/world.rs`)
+- [ ] Generate procedural 3D terrain `Mesh` directly from `WorldTerrainConfig::sample_height(x, z)` with vertex coloring by elevation/slope and flat lighting/directional sun so hills and central plaza are visually clear
+- [ ] Spawn geometric cuboid meshes matching `WorldTerrainConfig::static_obstacles()` (blocking wall, low walkable step, plaza pillars)
+- [ ] Add ambient + directional lighting and sky clear color
 
-### 2. Workspace & `lightyear 0.31` Setup
-- [ ] Add `lightyear 0.31` (with exact minimal headless features for server/protocol and client features for `mmo-client`) to root `Cargo.toml` and fetch dependencies
-- [ ] Verify `cargo tree -p mmo-server` still excludes `bevy_render` and `bevy_winit` after adding `lightyear`
+### 2. Geometric Characters & Smooth Visuals (`crates/mmo-client/src/characters.rs`)
+- [ ] Attach colored capsule mesh (`radius = 0.4`, `cylinder_length = 1.0`) + front facing visor/box to both `Predicted` local player and `Interpolated` remote players based on replicated `PlayerAppearance`
+- [ ] Smooth local `Predicted` visual position/yaw (exponential visual error decay on rollback corrections + frame interpolation between 30 Hz fixed ticks so 60–120 FPS rendering is silky smooth)
+- [ ] Ensure remote `Interpolated` players render smoothly from `lightyear`'s `Interpolated` `CharacterState`
 
-### 3. Shared Protocol (`crates/mmo-protocol`)
-- [ ] Update `crates/mmo-protocol` to register `lightyear` `ProtocolPlugin` (channels, `InputCommand` inputs, `NetEntityId`, `PlayerAppearance`, `CharacterState` prediction/interpolation registration)
-- [ ] Remove superseded custom `JsonCodec` framing code from `crates/mmo-protocol/src/codec.rs` (keeping clean domain IDs and message types)
+### 3. Classic WoW–Style Third-Person Camera & Input (`crates/mmo-client/src/camera.rs`, `crates/mmo-client/src/input.rs`)
+- [ ] Implement third-person orbit camera following the local player with scroll-wheel zoom
+- [ ] Support Classic WoW mouse controls: RMB drag rotates camera + character `yaw`, LMB drag orbits camera independently around the character
+- [ ] Map `W`/`A`/`S`/`D` (plus `Q`/`E` strafe) and `Space` jump into `DesiredInput` cleanly (handling edge-triggered jump across frames into 30 Hz fixed ticks)
 
-### 4. Headless Server & Client Networking (`crates/mmo-server`, `crates/mmo-client`)
-- [ ] Wire `lightyear` server plugins into `crates/mmo-server/src/main.rs` (and modular `crates/mmo-server/src/net.rs`) to accept connections, spawn authoritative players on `WorldTerrainConfig`, step via `mmo-sim::step_character`, and replicate state
-- [ ] Wire `lightyear` client plugins into `crates/mmo-client` (headless-testable client networking module) with `Predicted` local player + `Correction` smoothing and `Interpolated` remote players
+### 4. Debug HUD (`crates/mmo-client/src/hud.rs`)
+- [ ] Add `F3`-toggleable Bevy UI overlay showing connection status, RTT, local/remote entity counts, player position/grounded state, and optional confirmed-state wireframe/ghost indicator
 
-### 5. Phase 2 Verification
-- [ ] Add localhost automated integration tests verifying 2-client connect/move/jump replication and `LinkConditioner` (100 ms RTT ± 20 ms jitter + 5% loss) prediction convergence & reconciliation
+### 5. Phase 3 Verification
 - [ ] Run `cargo fmt --all -- --check`
 - [ ] Run `cargo clippy --workspace --all-targets -- -D warnings`
 - [ ] Run `cargo test --workspace` and verify `cargo tree -p mmo-server` excludes `bevy_render` / `bevy_winit`
+- [ ] Smoke test: launch `cargo run -p mmo-server` + 2 `cargo run -p mmo-client` instances (with distinct `MMO_CLIENT_ID`s) and verify smooth geometric movement, jumping, hill traversal, and mutual visibility
 
 ## Blockers / Open Questions
-- None. Ready to add `lightyear 0.31` and start Phase 2 implementation.
+- None.
 
 ## Last Session Summary
-- Refined architecture after critical review (ADR-010 through ADR-012): adopted `lightyear 0.31` for Client ↔ Zone networking/CSP/reconciliation/interpolation/AOI, locked no cross-border combat + no zone layering (with 6-lever crowded capital city strategy), and documented deferred `MmoSimPlugin` scheduling options in `docs/sim-scheduling-options/`.
-- Optimized `crates/mmo-sim`: stripped unused `avian3d` dynamic solver/joint/narrowphase/force/mass/interpolation plugins down to the 7-plugin spatial-query subset, cached the character capsule `Collider` via `OnceLock`, added idle grounded physics sleep, and replaced the cross-world determinism test with an idle-sleep test.
-- Updated `AGENTS.md`, `PLAN.md`, `TASKS.md`, `DECISION_LOG.md`, and `docs/*.md` to stay 100% consistent and ready for Phase 2 (`lightyear 0.31` integration).
+- Completed **Phase 2**: integrated `lightyear 0.31.0` across `mmo-protocol`, headless `mmo-server`, and `mmo-client` (with `MmoProtocolPlugin`, `MmoServerPlugin`, and `MmoClientNetPlugin`), removing the superseded custom `JsonCodec` and sharing `CharacterState` / `NetEntityId` / `PlayerAppearance` from `mmo-protocol`.
+- Verified all Phase 2 Definition of Done checks: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --workspace` (`3/3` `mmo-protocol`, `6/6` `mmo-sim`, `2/2` `mmo-server` localhost 2-client replication and 100 ms RTT ± 20 ms jitter + 5% loss `LinkConditioner` reconciliation tests), and `cargo tree -p mmo-server` excludes `bevy_render` and `bevy_winit`.
+- Recorded **ADR-014** in `DECISION_LOG.md` documenting required headless `StatesPlugin`, client `PredictionManager` opt-in resource, and `mmo-protocol` client/server feature split.

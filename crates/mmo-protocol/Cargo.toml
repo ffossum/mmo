@@ -4,7 +4,20 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+client = ["lightyear/client"]
+server = ["lightyear/server"]
+
 [dependencies]
+bevy = { workspace = true, default-features = false, features = ["std"] }
+lightyear = { workspace = true, default-features = false, features = [
+    "std",
+    "replication",
+    "prediction",
+    "interpolation",
+    "input_native",
+    "netcode",
+] }
 serde.workspace = true
-serde_json.workspace = true
 thiserror.workspace = true
