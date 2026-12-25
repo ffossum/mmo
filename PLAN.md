@@ -69,43 +69,59 @@ Sequential, verifiable engineering phases evolving from a clean Rust/Bevy techni
 
 ---
 
-## [ ] Phase 4: Storage Trait (`mmo-storage`), SQLite Persistence & Dynamic Priority AOI
-**Goal:** Add trait-abstracted persistence (saving/restoring character positions across reconnects and restarts) and 2D spatial grid + dynamic priority/rate-decaying AOI (scaling crowded capital cities without zone layering), validated by a 100+ bot load harness.
+## [ ] Phase 4: Persistence (`mmo-storage`) & Spatial Interest Management (AOI)
+**Goal:** Add trait-abstracted PostgreSQL persistence (`InMemoryStore` + `PostgresStore`, skipping SQLite per ADR-015) saving/restoring character state across reconnects and restarts, gate development auth keys cleanly, and add spatial interest management (AOI) aligned with `lightyear`/`bevy_replicon` visibility to scale crowded zones without layering (ADR-011, ADR-016).
 **Dependencies:** Phase 3.
-**Key Deliverables:**
-- `crates/mmo-storage`: `CharacterRepository` trait with `OwnershipEpoch` fencing, `InMemoryStore`, and `SqliteStore` (embedded migrations).
-- Server async checkpointing + disconnect/shutdown flush without blocking the 30 Hz tick loop.
-- 2D spatial grid AOI (`32m` cells, `96m` enter / `112m` exit hysteresis) driving `lightyear` visibility + distance/idle rate-decaying priority budgeting and per-client visible cap (ADR-011).
-- Headless bot load-test harness benchmarking tick duration with 100+ simulated clients (mix of moving and idle city crowds).
+**High-Level Scope (concrete implementation details investigated in `TASKS.md` when starting the phase):**
+- `crates/mmo-storage`: async repository traits with `OwnershipEpoch` fencing, normalized `accounts` + `characters` schema keyed by `CharacterId`, `InMemoryStore`, `PostgresStore` (`sqlx`), and local dev PostgreSQL setup.
+- Non-blocking persistence integration in `mmo-server` (load on connect, periodic dirty checkpointing, disconnect/shutdown flush without blocking the 30 Hz loop) and gating `DEV_PRIVATE_KEY` behind a dev-only feature/module.
+- Spatial AOI & visible-entity budgeting integrated with `lightyear`/`bevy_replicon` per-client visibility (paired with `set_if_neq` idle suppression).
+- Headless 100+ bot load-test harness benchmarking server tick duration with a mix of moving and idle entities.
 **Definition of Done:**
 - `cargo fmt --all -- --check`
 - `cargo clippy --workspace --all-targets -- -D warnings`
-- `cargo test -p mmo-storage` passes CRUD + `OwnershipEpoch` stale-write rejection tests against both `InMemoryStore` and `SqliteStore`.
-- `cargo test -p mmo-server` passes AOI enter/exit culling tests and reconnect persistence tests.
-- Load harness runs 100 headless bots on localhost while keeping server p95 tick time `< 16ms` (under half the 33.3ms budget).
+- `cargo test -p mmo-storage` passes CRUD + `OwnershipEpoch` stale-write rejection tests against `InMemoryStore` (always) and `PostgresStore` (when `DATABASE_URL` is configured).
+- `cargo test -p mmo-server` passes reconnect persistence and AOI visibility culling tests.
+- Load harness runs 100 headless bots on localhost while keeping server p95 tick time `< 16 ms` (under half the 33.3 ms budget).
 
 ---
 
-## [ ] Phase 5: Multi-Zone Distributed Handoff Prototype (Option 3)
-**Goal:** Validate the Option 3 distributed-zones architecture: run two adjacent `mmo-server` zones separated by a non-combat transition corridor with inter-zone border ghost replication and signed-token seamless client handoff.
+## [ ] Phase 5: Core Gameplay Vertical Slice (Single Zone)
+**Goal:** Build and iterate on the core moment-to-moment gameplay loop on a single Zone Server before introducing multi-zone distribution—locking in the movement and combat style (e.g., tab-targeting vs. aimed action combat via experimentation) while preserving `ZoneId` and `OwnershipEpoch` boundaries so state remains handoff-ready (ADR-016).
 **Dependencies:** Phase 4.
-**Key Deliverables:**
-- Zone border configuration (50m overlap band + 8m hysteresis, non-combat corridor per ADR-011).
-- Internal Zone ↔ Zone messaging (in-memory/local TCP or NATS) streaming read-only border ghost transforms and executing `OwnershipEpoch`-fenced entity handoffs.
-- `ZoneHandoff` reliable control message + client `lightyear` session switch to the target Zone Server.
-- Automated multi-process integration test: client walks across the Zone 1 ↔ Zone 2 corridor, observes a stationary entity across the border before crossing, and completes handoff cleanly.
+**High-Level Scope (detailed in `TASKS.md` when Phase 5 starts):**
+- Evaluate and finalize the core movement/combat feel (including whether `lightyear_avian3d` lag compensation is needed for aimed attacks).
+- Core character stats, health/resources, abilities/cooldowns, and server-authoritative combat resolution.
+- Basic NPCs (spawning, aggro/combat, leashing, respawns) and minimal loot/inventory persistence through `mmo-storage`.
+- Geometry pipeline support for caves/overhangs and full static-mesh (`Collider::trimesh`) zone landscapes without requiring a heightmap.
 **Definition of Done:**
 - `cargo fmt --all -- --check`
 - `cargo clippy --workspace --all-targets -- -D warnings`
-- `cargo test --workspace` passes the 2-zone handoff + border ghost visibility integration test.
+- `cargo test --workspace` passes automated server-authoritative combat, NPC, and persistence tests.
+- Playable 2-client vertical slice verified on localhost (movement, combat against NPCs, loot/state persistence across reconnect).
 
 ---
 
-## [ ] Phase 6+: Production Realm Evolution (Post-PoC Horizon)
-**Goal:** Evolve the validated distributed-zone foundation into a full Classic WoW–inspired realm.
+## [ ] Phase 6: Multi-Zone Distributed Handoff Prototype
+**Goal:** Validate the distributed-zones architecture (ADR-001, ADR-011) with real gameplay state: run two adjacent `mmo-server` zones separated by a non-combat transition corridor with cross-border ghost visibility and `OwnershipEpoch`-fenced seamless client handoff.
 **Dependencies:** Phase 5.
-**Planned Sub-Phases (to be detailed when Phase 5 completes):**
-- **6A — PostgreSQL & Redis/Valkey Backend:** Implement `PostgresStore` for `mmo-storage` and Redis/Valkey session/presence/zone registry + pub/sub.
-- **6B — Instance Servers & Portal Transfers:** On-demand dungeon/raid Bevy processes + explicit atomic portal handoff protocol.
-- **6C — Classic WoW Core Gameplay Loop:** Tab-targeting, server-authoritative combat & Global Cooldown (GCD), spell casting, buffs/auras, NPC AI/aggro/leashing.
-- **6D — Realm Social & Economy Services:** Auth/Character Select service, out-of-band cross-zone chat, parties/raids, guilds, mail, and transactional Auction House.
+**High-Level Scope (detailed in `TASKS.md` when Phase 6 starts):**
+- Zone-local `(ZoneId, Vec3)` coordinate boundaries and non-combat transition corridors.
+- Inter-zone messaging for read-only border ghost visibility and atomic `OwnershipEpoch`-fenced entity transfer (carrying full persisted/active gameplay state).
+- Reliable client handoff flow switching `lightyear` Netcode sessions cleanly between Zone Servers.
+- Automated multi-process integration test verifying border ghost observation and seamless crossing.
+**Definition of Done:**
+- `cargo fmt --all -- --check`
+- `cargo clippy --workspace --all-targets -- -D warnings`
+- `cargo test --workspace` passes the 2-zone border ghost visibility and seamless handoff integration test.
+
+---
+
+## [ ] Phase 7+: Production Realm Evolution
+**Goal:** Evolve the validated gameplay and distributed-zone foundation into a full Classic WoW–inspired realm.
+**Dependencies:** Phase 6.
+**Planned Areas (each scoped into `TASKS.md` when started):**
+- **Real-Time Broker & Fleet Coordination:** Introduce a single real-time broker (candidate options: **Valkey** or **NATS** — decision deferred until needed per ADR-016) for zone registry, presence, session handoff coordination, and pub/sub.
+- **Instance Servers & Portal Transfers:** On-demand dungeon/raid headless Bevy processes with explicit atomic portal transfers.
+- **Auth, Character Select & Realm Services:** Out-of-band services for login/session minting, character management, cross-zone chat, parties/raids, guilds, mail, and transactional Auction House (transport protocol TBD — e.g., HTTPS/JSON, gRPC, or WebSockets).
+- **World Content & Asset Pipeline:** Authoring/loading multi-zone terrain, caves, interiors, and full-mesh landscapes shared cleanly between `mmo-sim` and `mmo-client`.

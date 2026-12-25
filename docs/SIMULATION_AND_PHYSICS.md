@@ -5,21 +5,19 @@
 Both `mmo-server` and `mmo-client` execute the exact same movement and static collision code from `mmo-sim`:
 
 - **Engine:** Bevy `0.20` (headless subset in `mmo-sim`: `default-features = false, features = ["std"]`) + `avian3d` `0.8` (`default-features = false, features = ["3d", "parry-f32", "default-collider"]`).
-- **Minimal `avian3d` Plugin Subset (ADR-012):** Only the spatial-query plugins are registered (`PhysicsSchedulePlugin`, `ColliderHierarchyPlugin`, `ColliderTransformPlugin`, `ColliderBackendPlugin`, `ColliderTreePlugin`, `SpatialQueryPlugin`, `PhysicsTransformPlugin`). Unused dynamic solver, joint, force, narrowphase, broadphase pair-generation, and physics-interpolation plugins remain deactivated until dynamic bodies are explicitly needed.
-- **Fixed Timestep:** `Time<Fixed>` locked to **`30 Hz`** (`33.333 ms` per step).
-- **No Rendering Coupling:** `mmo-sim` never spawns meshes, materials, cameras, or lights.
-- **Portability Without Cross-Platform Bitwise Determinism:** Code stays strictly portable Rust/Bevy (no OS-specific dependencies), but we do **not** chase bitwise floating-point determinism across CPU architectures—tolerant reconciliation smoothing handles tiny `1 ULP` differences gracefully.
-
-- **FixedUpdate Scheduling (ADR-013):** `MmoSimPlugin` configures `(SimSet::Input, SimSet::Step, SimSet::PostStep).chain()` in `FixedUpdate` (see [sim-scheduling-options/option-a-sim-sets.md](./sim-scheduling-options/option-a-sim-sets.md)). `lightyear`/server input systems populate `PendingInput` in `SimSet::Input`, `step_characters_system` runs in `SimSet::Step`, and tick/AOI/visual hooks run in `SimSet::PostStep`. Remote `Interpolated` entities never carry `PendingInput`.
+- **Minimal `avian3d` Plugin Subset (ADR-012):** Only the 7 spatial-query plugins are registered (`PhysicsSchedulePlugin`, `ColliderHierarchyPlugin`, `ColliderTransformPlugin`, `ColliderBackendPlugin`, `ColliderTreePlugin`, `SpatialQueryPlugin`, `PhysicsTransformPlugin`), with `ColliderTreeSystems` anchored into `PhysicsStepSystems::BroadPhase` / `Solver`. Unused dynamic solver, joint, force, narrowphase, broadphase pair-generation, and physics-interpolation plugins remain deactivated until dynamic bodies are explicitly needed.
+- **Fixed Timestep & Scheduling (ADR-013):** `Time<Fixed>` locked to **`30 Hz`** (`sim_tick_duration()`). `MmoSimPlugin` configures `(SimSet::Input, SimSet::Step, SimSet::PostStep).chain()` in `FixedUpdate`: input systems populate `PendingInput` in `SimSet::Input`, `step_characters_system` runs in `SimSet::Step`, and tick/AOI/visual hooks run in `SimSet::PostStep`. Remote `Interpolated` entities never carry `PendingInput`.
+- **Zone-Local `f32` Coordinates (ADR-016):** Every entity position is zone-local (`(ZoneId, Vec3)`). Keeping each zone centered near its own origin preserves sub-millimeter `f32` precision across multi-kilometer zones without requiring `f64` physics.
+- **No Rendering Coupling & Pragmatic Portability:** `mmo-sim` never pulls in rendering/windowing crates or OS-specific APIs. We do **not** pursue cross-platform bitwise floating-point determinism—tolerant reconciliation smoothing handles tiny `1 ULP` differences gracefully.
 
 ---
 
 ## 2. Kinematic Character Controller on `avian3d` `SpatialQuery`
 
-Classic WoW movement feels snappy, responsive, and grounded—not floaty like unconstrained rigid bodies. Characters are simulated with a pure `step_character(...)` function using `avian3d`'s `SpatialQuery::cast_shape` against static world geometry (`GameLayer::WorldStatic`):
+Characters are simulated with a pure `step_character(...)` function using `avian3d`'s `SpatialQuery::cast_shape` against static world geometry (`GameLayer::WorldStatic`):
 
 - **Cached Capsule Collider:** `Collider::capsule(radius = 0.4, length = 1.0)` (total height `1.8m`, center-to-feet `0.9m`), initialized once via `OnceLock` to avoid per-tick allocations.
-- **Idle Character Physics Sleep:** Grounded characters with `velocity == Vec3::ZERO` and neutral input (`move_forward == 0`, `move_right == 0`, `!jump`) skip all spatial queries and only update `yaw`—cutting physics CPU by ~70–80% in crowded capital cities.
+- **Idle Character Physics Sleep & Change-Detection Hygiene:** Grounded characters with `velocity == Vec3::ZERO` and neutral input (`move_forward == 0`, `move_right == 0`, `!jump`) skip all spatial queries and only update `yaw`. `step_characters_system` writes state via `state.set_if_neq(next)` so sleeping characters trigger **zero** `Changed<CharacterState>` events and transmit **zero** network mutation updates.
 
 ### Movement Constants (`mmo-sim::movement`)
 | Parameter | Default Value | Notes |
@@ -42,38 +40,45 @@ Classic WoW movement feels snappy, responsive, and grounded—not floaty like un
 
 ---
 
-## 3. Shared Landscape & PoC Geometry
+## 3. World Geometry: PoC Procedural Landscape → Full-Mesh & Cave-Capable Zones
 
-### Procedural PoC Terrain (`mmo-sim::terrain`)
-Both server and client build the exact same landscape from `WorldTerrainConfig::new(seed)`:
-- Flat central plaza (`r <= 12m`) smoothly blending into gentle walkable rolling hills (`r >= 22m`), plus deterministic static geometric obstacles (blocking east wall, walkable `0.30m` west step, plaza pillars).
-- **Heightfield Layout Constraint (ADR-009):** `WorldTerrainConfig::build_height_grid` enforces `subdivisions_x == subdivisions_z` and iterates outer over `X`, inner over `Z` to match `avian3d 0.8` / `parry3d 0.31`'s column-major `Array2` flattening. Client mesh generation samples `WorldTerrainConfig::sample_height(x, z)` directly so visuals and physics match exactly.
+### PoC Terrain (`mmo-sim::terrain::WorldTerrainConfig`)
+For the initial tech PoC, both server and client construct the same procedural landscape from `WorldTerrainConfig::new(seed)`:
+- Flat central plaza (`r <= 12m`) with a 12-slot obstacle-free circular spawn ring (`r = 3.0m`) blending into gentle walkable hills, plus deterministic cuboid obstacles.
+- **Heightfield Layout Constraint (ADR-009):** `WorldTerrainConfig::build_height_grid` enforces `subdivisions_x == subdivisions_z` and iterates outer over `X`, inner over `Z` to match `avian3d 0.8` / `parry3d 0.31`'s column-major `Array2` flattening.
+
+### Production Zone Geometry (Caves & Heightmap-Optional Landscapes — ADR-016)
+`WorldTerrainConfig` is strictly a PoC map generator—**production zones are not tied to 2.5D heightfields**:
+- Because `step_character` queries `GameLayer::WorldStatic` via `avian3d::SpatialQuery` without assuming a heightmap, any static `avian3d` collider works identically—including `Collider::trimesh`, compound colliders, and `Collider::heightfield`.
+- Production zones will support **caves, overhangs, bridges, multi-story buildings, and dungeons**, allowing each zone/landscape to use **either**:
+  - Chunked heightfields combined with static `Collider::trimesh` props/structures/caves, **or**
+  - **Entire landscapes modeled purely as static triangle meshes (`Collider::trimesh`) with no heightmap at all**.
 
 ### PoC Client Visuals & Camera (`mmo-client`)
-- **Characters:** Colored capsule mesh matching the `0.4m` radius / `1.0m` cylinder collider + front facing visor/box so `yaw` is immediately legible.
-- **Classic WoW–Style Camera:** Third-person orbit camera with scroll zoom; RMB drag rotates camera + character `yaw`; LMB drag orbits camera independently; WASD + Space for movement and jumping.
+- **Characters:** Colored capsule matching the `0.4m` radius / `1.0m` cylinder collider + front facing visor + backpack accent, driven by a dedicated visual rig entity with 30 Hz frame interpolation (`overstep_fraction`) and exponential rollback error decay.
+- **Camera:** Third-person orbit camera with scroll zoom and terrain clearance; exact combat/movement camera feel remains open for experimentation on prototype branches in Phase 5.
 
 ---
 
 ## 4. Prediction, Rollback Reconciliation & Remote Interpolation (`lightyear 0.31`)
 
-`lightyear 0.31` drives all client-side prediction, rollback reconciliation, and remote interpolation directly over `mmo-sim`'s `CharacterState` component:
+`lightyear 0.31` drives client-side prediction, rollback reconciliation, and remote interpolation directly over `mmo-sim`'s `CharacterState` component (requiring `PredictionManager` initialized on the client per ADR-014):
 
 ```mermaid
 flowchart LR
-    IN["Client Input Sampling\n(lightyear InputPlugin)"] --> PRED["Local FixedUpdate\n(step_character on Predicted)"]
-    SNAP["Server Confirmed Snapshot\n(lightyear Replication)"] --> CHK{"Compare Confirmed\nvs Predicted History"}
+    IN["Client Input Sampling\n(lightyear_inputs_native)"] --> PRED["Local FixedUpdate\n(SimSet::Input -> Step on Predicted)"]
+    SNAP["Server Confirmed Snapshot\n(lightyear Replication)"] --> CHK{"should_rollback_character_state\n(0.02m pos / 0.1 vel / grounded)"}
     CHK -- "Within tolerance" --> OK["Continue Smoothly"]
     CHK -- "Diverged" --> RB["lightyear Rollback:\nRewind & Re-Run FixedUpdate"]
-    RB --> CORR["Visual Correction Smoothing\n(Exponential Decay to Logical Pos)"]
+    RB --> CORR["Visual Error Smoothing\n(Exponential Decay on Visual Rig)"]
 ```
 
-- **Local Player (`Predicted`):** Runs `step_character` immediately in `FixedUpdate` for zero-latency feel. When a confirmed server snapshot diverges beyond tolerance (e.g., packet loss or server override), `lightyear` rewinds `CharacterState` to the confirmed tick, replays buffered inputs through `FixedUpdate`, and blends the visual mesh offset smoothly over ~100ms (`Correction`) so small adjustments never snap harshly.
-- **Remote Players (`Interpolated`):** `lightyear` buffers confirmed snapshots (~100ms render delay) and smoothly interpolates position and yaw between snapshots without running local physics on remote entities.
+- **Local Player (`Predicted`):** Runs `step_character` immediately in `FixedUpdate` for zero-latency feel, with frame interpolation between 30 Hz ticks and smooth exponential decay of any rollback position offset.
+- **Remote Players (`Interpolated`):** `lightyear` buffers confirmed snapshots and interpolates `CharacterState` smoothly via `lerp_character_state` (shortest-arc yaw) without running local physics on remote entities.
 
 ---
 
 ## 5. Verification Strategy
-- **Headless Physics Suite (`mmo-sim`):** Automated tests verify heightfield landing, blocking wall stopping, low ledge step-up, jumping arc & landing, walkable terrain slope traversal, and idle physics sleep.
-- **Simulated Network Tests (`lightyear` `LinkConditioner`):** Automated integration tests under 100ms RTT ± 20ms jitter + 5% packet loss verify prediction convergence and smooth remote interpolation.
-- **Client Debug HUD (`F3`):** Toggle showing RTT, tick offset, rollback/correction stats, and optional server confirmed ghost marker.
+- **Headless Physics Suite (`mmo-sim`):** Automated tests verify heightfield landing, blocking wall stopping, low ledge step-up, jumping arc & landing, walkable slope traversal, 12-slot spawn ring clearance, `SimSet` ordering, and zero `Changed<CharacterState>` when idle.
+- **Simulated Network Tests (`mmo-server/tests/networking.rs`):** Automated localhost 2-client replication and `LinkConditioner` (100 ms RTT ± 20 ms jitter + 5% loss) prediction convergence + forced server override reconciliation tests.
+- **Client Debug HUD (`F3` / `F4`):** Displays connection status, RTT, zone/session/entity IDs, position/speed/grounded state, remote players, and optional logical-position ghost capsule.

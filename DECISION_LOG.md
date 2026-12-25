@@ -44,7 +44,7 @@ Concise log of major architectural decisions and non-obvious constraints so futu
 
 ### ADR-007: Trait-Abstracted Storage (`mmo-storage`), SQLite → PostgreSQL + Redis/Valkey
 - **Date:** 2026-12-24
-- **Status:** Accepted
+- **Status:** Refined by ADR-015 (2026-12-25)
 - **Decision:** Abstract all persistence behind async repository traits in `mmo-storage`. Start with `InMemoryStore` and `SqliteStore` for zero-infra local development, targeting PostgreSQL (ACID source of truth) + Redis/Valkey (sessions/presence/pubsub) in production.
 - **Constraint:** All character state writes must enforce monotonic `OwnershipEpoch` fencing to prevent split-brain overwrites or item duplication during zone handoffs.
 
@@ -96,3 +96,19 @@ Concise log of major architectural decisions and non-obvious constraints so futu
   2. Client apps must explicitly call `app.init_resource::<PredictionManager>()` to opt into `lightyear`'s prediction history & rollback pipeline (without it, rollback silently does not run).
   3. `mmo-protocol` exposes `client` and `server` pass-through features (`lightyear/client`, `lightyear/server`) so production `mmo-server` compiles server-only while dev-dependencies can run both client and server in headless integration tests.
   4. `CharacterState`, `NetEntityId`, `PlayerAppearance`, and `sim_tick_duration()` live in `mmo-protocol` (re-exported by `mmo-sim`) so replication registration has zero circular dependencies and `mmo-sim` / `lightyear` share the exact 30 Hz `Duration`.
+
+### ADR-015: Skip SQLite — Implement `InMemoryStore` + `PostgresStore` Directly in `mmo-storage`
+- **Date:** 2026-12-25
+- **Status:** Accepted
+- **Decision:** Skip building an intermediate `SqliteStore`. Implement `InMemoryStore` (for zero-infra unit/integration tests and quick local PoC launches without `DATABASE_URL`) and `PostgresStore` (via `sqlx`, real PostgreSQL migrations, and local `docker-compose.yml` or local Postgres) directly behind `mmo-storage`'s repository traits starting in Phase 4.
+- **Rationale:** Avoids throwaway SQLite dialect/migration duplication and tests real PostgreSQL row locking, connection pooling, and multi-process `OwnershipEpoch` fencing from day 1 (especially valuable for Phase 6's two-zone distributed handoff).
+
+### ADR-016: Architectural Refinements — Gameplay-Before-Multi-Zone, Zone-Local Coordinates, Mesh/Cave Landscapes, Netcode/UDP & Single Real-Time Broker
+- **Date:** 2026-12-25
+- **Status:** Accepted
+- **Decision:**
+  1. **Roadmap ordering & high-level phases:** Build the Core Gameplay Vertical Slice (Phase 5) *before* Multi-Zone Distributed Handoff (Phase 6) so zone migration serializes real gameplay state rather than a toy struct. Keep `PLAN.md` phases high-level and investigate/record concrete implementation details in `TASKS.md` only when starting each phase.
+  2. **Change-detection hygiene:** Update `CharacterState` via `set_if_neq` in `mmo-sim` so idle sleeping characters trigger zero `Changed<CharacterState>` updates in `lightyear`/`bevy_replicon`.
+  3. **Account/Character identity:** Model `accounts` + `characters` keyed by `CharacterId` from Phase 4 and gate `DEV_PRIVATE_KEY` behind a dev-only feature/module.
+  4. **Zone-local `f32` coordinates & cave/mesh landscapes:** Address all world positions as zone-local `(ZoneId, Vec3)` to preserve sub-millimeter `f32` precision. Support caves, overhangs, bridges, and landscapes modeled either with chunked heightfields + `Collider::trimesh` props **or** purely as static triangle meshes (`Collider::trimesh`) with no heightmap at all.
+  5. **Transport & lean backend infra:** Standardize real-time Client ↔ Zone traffic on **`lightyear` Netcode over UDP**; leave out-of-band Auth/Character/Social protocol open (possible options: HTTPS/JSON, gRPC, WebSockets). Limit backend infra to **PostgreSQL + one real-time broker** (candidate options: **Valkey** or **NATS**; exact broker deferred until multi-server phases).

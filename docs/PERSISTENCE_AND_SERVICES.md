@@ -18,30 +18,31 @@ pub trait CharacterRepository: Send + Sync + 'static {
 }
 ```
 
-### Backends Across Phases
+### Backends Across Phases (ADR-015)
 
 | Phase | Backend Implementation | Purpose |
 | :--- | :--- | :--- |
-| **Phase 1–4 (Core Movement PoC)** | `InMemoryStore` | Zero external dependencies; instant unit & integration tests |
-| **Phase 5 (Persistence Validation)** | `SqliteStore` (via `sqlx`, embedded local file) | Real SQL migrations, ACID persistence across server restarts, zero Docker setup for local dev |
-| **Phase 7+ (Production Realm)** | `PostgresStore` (via `sqlx`) + `Redis / Valkey` | Production ACID source of truth + ephemeral cluster coordination |
+| **Phase 1–3 (Core Movement PoC)** | Ephemeral in-memory | Zero external dependencies while validating core physics & networking |
+| **Phase 4+ (Persistence & Gameplay)** | `InMemoryStore` + `PostgresStore` (via `sqlx` PostgreSQL) | `InMemoryStore` powers fast zero-infra tests and quick local runs without `DATABASE_URL`; `PostgresStore` provides real ACID migrations, row-level locking, and multi-process `OwnershipEpoch` fencing from day 1 |
+| **Phase 6+ (Multi-Zone & Production Realm)** | `PostgresStore` + **Single Real-Time Broker (TBD: Valkey or NATS)** | Adds ephemeral cluster coordination (sessions, presence, zone registry, border ghost pub/sub) alongside PostgreSQL |
 
 ---
 
-## 2. Production Data Architecture
+## 2. Production Data Architecture (2 Core Systems Max)
+
+To keep operations and failure modes lean, production backend infrastructure is capped at **PostgreSQL + one real-time broker**:
 
 ### PostgreSQL (ACID Source of Truth)
 Owns all durable state where consistency and anti-duplication matter:
-- **Accounts & Credentials:** Account ID, Argon2 password hashes / OAuth links, bans/flags.
-- **Characters:** Character ID, account ownership, name (unique per realm), appearance/archetype, last authoritative `zone_id`, `(x, y, z, yaw)`, level/stats, `ownership_epoch`.
+- **Accounts (`accounts`):** `AccountId` PK, credentials/auth identity, flags/status (introduced cleanly in the initial Phase 4 schema so Auth & Character Select require zero schema rewrites later).
+- **Characters (`characters`):** `CharacterId` PK, `account_id` FK, unique realm `name`, appearance/archetype, last authoritative `zone_id`, zone-local `(pos_x, pos_y, pos_z, yaw)`, `ownership_epoch`, and future stats/progression.
 - **Economy & Inventory (Future):** Bags, items, currency, mail attachments, auction listings—always mutated inside explicit database transactions so crashes or zone transfers can **never** duplicate or delete items.
 
-### Redis / Valkey (Ephemeral Real-Time State)
-Owns fast, non-durable coordination data:
-- **Active Sessions:** `session_token -> account_id, gateway_id, active_zone_id`.
-- **Zone & Instance Registry:** Live map of `zone_id -> internal_addr, load_metrics, heartbeat_ttl`.
-- **Ownership Leases / Fencing:** Fast verification of the current `OwnershipEpoch` during zone handoffs.
-- **Pub/Sub & Streams:** Low-latency cross-zone chat, party updates, and social presence.
+### Single Real-Time Broker (TBD: Valkey or NATS)
+When multi-zone and cross-zone services are introduced (Phase 6+), a single real-time broker will handle fast, non-durable coordination data—exact choice deferred until needed (strong candidate options: **Valkey** or **NATS with JetStream/KV**):
+- **Active Sessions & Zone/Instance Registry:** Live map of active sessions and `zone_id -> addr, health, load`.
+- **Ownership Leases / Fencing:** Fast verification of current `OwnershipEpoch` during zone handoffs.
+- **Pub/Sub & Event Streams:** Low-latency border ghost replication, cross-zone chat, party updates, and social presence.
 
 ---
 
@@ -65,15 +66,15 @@ We prevent this with **Monotonic Fencing Tokens (`OwnershipEpoch`)**:
 ## 4. Async Save Strategy (Keeping Ticks Non-Blocking)
 
 Zone Servers **never** block the 30 Hz Bevy `FixedUpdate` loop on database I/O:
-- **Periodic Checkpoints:** Dirty characters are flushed asynchronously on a staggered timer (e.g., every 30–60 seconds) on background `tokio` tasks.
+- **Periodic Checkpoints:** Dirty characters are flushed asynchronously on a staggered timer on background async tasks.
 - **Event-Driven Saves:** Critical transitions—logout, zone handoff, trade completion, loot acquisition—trigger an immediate async transactional save with confirmation before releasing ownership.
 - **Graceful Shutdown:** On `SIGTERM`, a Zone Server pauses new inputs, flushes all dirty characters to storage, and acknowledges shutdown cleanly.
 
 ---
 
-## 5. Out-of-Band Realm Services (Post-PoC)
+## 5. Out-of-Band Realm Services (Phase 7+)
 
-Systems that span zones or survive zone restarts live outside `mmo-zone`:
-- **Auth & Character Service:** Validates login credentials, issues signed short-lived Gateway session tokens, serves character lists, and places newly entering players onto their last saved `zone_id`.
-- **Social Service:** Manages channels (Say/Zone routed via Zone; Whisper/Party/Raid/Guild routed via Social), friend lists, and online presence across the whole realm.
+Systems that span zones or survive zone restarts live outside `mmo-server` (out-of-band client protocol TBD—possible options: HTTPS/JSON, gRPC, WebSockets):
+- **Auth & Character Service:** Validates login credentials, serves account character lists, and issues signed short-lived `lightyear` Netcode `ConnectToken`s placing players onto their last saved `zone_id`.
+- **Social Service:** Manages channels (Say/Zone via Zone; Whisper/Party/Raid/Guild via Social), friend lists, and online presence across the whole realm.
 - **Economy Service:** Handles mail and Auction House asynchronously via PostgreSQL transactions so items safely cross zone boundaries without locking simulation servers.

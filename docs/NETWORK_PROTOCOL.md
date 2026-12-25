@@ -1,79 +1,70 @@
 # Network Protocol & Replication Specification (`lightyear 0.31`)
 
-## 1. Networking Stack Overview
+## 1. Transport Stack
 
-Client ↔ Zone Server networking uses **[`lightyear` `0.31`](https://crates.io/crates/lightyear)** (native Bevy `0.20` ECS networking) so we get production-grade prediction, rollback reconciliation, remote entity interpolation, binary delta compression, packet splitting, and bandwidth management out of the box.
-
-- **Transport:** `lightyear` UDP (`netcode`) or QUIC/WebTransport for native desktop clients (encrypted & authenticated via connection tokens; unreliable datagrams for ticks/snapshots + reliable ordered channels for control/events).
-- **Serialization:** Compact binary serialization + delta compression managed by `lightyear` (eliminates JSON MTU bottlenecks automatically and keeps snapshot bandwidth low in crowded zones).
-- **Debugging & Inspection:** Instead of raw JSON on the wire, inspect live replicated state and protocol traffic via `tracing` structured logs, `lightyear` diagnostics/metrics, and client debug HUD overlays (`F3`).
-- **Network Condition Simulation:** `lightyear`'s built-in `LinkConditioner` injects artificial RTT latency, jitter, and packet loss directly in automated tests and dev runs.
+- **Real-Time Client ↔ Zone Traffic (Decided):** **[`lightyear` `0.31`](https://crates.io/crates/lightyear)** running **Netcode (`lightyear_netcode`) over native UDP (`lightyear_udp`)**.
+  - Provides `chacha20poly1305` packet encryption, signed `ConnectToken` session authentication (which maps cleanly to Auth Service login and Zone Handoff tokens), zero head-of-line blocking, reliable ordered channels alongside unreliable sequenced state updates, binary delta compression, packet fragmentation, client-side prediction/rollback, and remote entity interpolation.
+  - Development builds use an explicitly dev-gated private key (`dev_auth`); production deployments issue per-session signed `ConnectToken`s from the Auth/Coordinator service so private keys never touch client binaries.
+- **Out-of-Band Client ↔ Backend Traffic (Deferred):** Auth/Login, Character Select, Social/Chat, Mail, and Auction House do **not** run over the 30 Hz zone UDP loop. The out-of-band wire protocol will be chosen when those services are designed (candidate options include **HTTPS/JSON**, **gRPC**, or **WebSockets** for persistent chat/presence streams).
+- **Debugging & Network Simulation:** Inspect live state via `tracing` structured logs, `lightyear` metrics, and the client `F3`/`F4` debug HUD; inject latency, jitter, and packet loss in tests via `lightyear`'s built-in `LinkConditioner`.
 
 ---
 
 ## 2. Shared Protocol Crate (`mmo-protocol`)
 
-`mmo-protocol` defines the contract compiled into both `mmo-server` and `mmo-client`:
+`mmo-protocol` defines the contract compiled into both `mmo-server` and `mmo-client`, with `client` and `server` pass-through features (`lightyear/client`, `lightyear/server`) keeping production `mmo-server` server-only (ADR-014).
 
 ### Core Domain IDs
 - `EntityId(u64)`, `ZoneId(u32)`, `SessionId(u64)`, `CharacterId(u64)`, `OwnershipEpoch(u64)`, `Tick(u64)`.
 
 ### Replicated Components & Prediction/Interpolation Modes
-Registered identically on server and client via a shared `ProtocolPlugin` in `mmo-protocol`:
+Registered identically on server and client via `MmoProtocolPlugin`:
 
 | Component | Replication Mode (Local Player) | Replication Mode (Remote Players) | Purpose |
 | :--- | :--- | :--- | :--- |
 | `NetEntityId` | Confirmed (immutable) | Confirmed (immutable) | Stable network identity across logs, UI, and zone handoffs |
 | `PlayerAppearance` | Confirmed (immutable) | Confirmed (immutable) | Display name, geometric archetype, RGBA color |
-| `CharacterState` (`position`, `velocity`, `yaw`, `grounded`) | **`Predicted`** (with visual `Correction` smoothing) | **`Interpolated`** (buffered render delay) | Authoritative kinematic state stepped in `mmo-sim` |
+| `CharacterState` (`position`, `velocity`, `yaw`, `grounded`) | **`Predicted`** (tolerant rollback predicate + visual smoothing) | **`Interpolated`** (shortest-arc `lerp_character_state`) | Authoritative zone-local kinematic state stepped in `mmo-sim` |
 
 ### Client Inputs (`InputCommand`)
-- Sampled at 30 Hz `FixedUpdate` and sent redundantly by `lightyear`'s input plugin so single-packet drops rarely stall server stepping:
-  - `move_forward: f32` (sanitized & clamped)
-  - `move_right: f32` (sanitized & clamped)
-  - `yaw: f32` (finite angle)
-  - `jump: bool`
+- Sampled at 30 Hz `FixedUpdate` and streamed redundantly by `lightyear_inputs_native`:
+  - `move_forward: f32`, `move_right: f32`, `yaw: f32`, `jump: bool` (extensible if aimed action combat adds `aim_pitch` and combat action slots).
 - Server always sanitizes incoming inputs (`InputCommand::sanitized`) before stepping `mmo-sim`.
 
 ### Channels & Control Messages
-- **`ControlChannel` (Reliable, Ordered):**
+- **`ControlChannel` (Reliable, Ordered, Bidirectional):**
   - `ClientHello { protocol_version, display_name }`
-  - `ServerWelcome { session_id, zone_id, player_entity_id, world_seed, tick_rate_hz }`
-  - `ZoneHandoff { target_zone_id, target_addr, handoff_token, spawn_position }` (Phase 5+)
-  - `ClientGoodbye { reason }`
-- **State Replication & Input Channels (Unreliable / Sequenced):** Managed internally by `lightyear` with automatic packet splitting, delta compression, and bandwidth priority budgeting.
+  - `ServerWelcome { protocol_version, session_id, zone_id, player_entity_id, tick_rate_hz, world_seed }`
+  - Future reliable control messages (e.g., `ZoneHandoff` with signed `ConnectToken` + target zone address).
+- **Replication & Input Channels:** Managed internally by `lightyear` / `bevy_replicon`.
 
 ---
 
-## 3. Tick Synchronization & Bandwidth Control
+## 3. Tick Synchronization & Server Scheduling
 
-- **Fixed Simulation Rate:** **`30 Hz`** (`dt = 1/30 s`) on both server and client `FixedUpdate`.
-- **Clock & Input Buffering:** `lightyear` handles client-to-server tick synchronization, adaptive time-dilation pacing for clock drift, and server-side input buffering automatically.
-- **Replication Send Rate:** Configurable independently of simulation rate (e.g., `20–30 Hz` for nearby active entities, lower for distant/idle entities via priority accumulation).
-
----
-
-## 4. Spatial Interest Management (AOI) & Capital City Scaling (Phase 4+)
-
-Because realms have **no zone layering**, crowded capital cities (300–600+ players) rely on a **2D Uniform Spatial Grid** paired with `lightyear`'s visibility filtering (`NetworkVisibility` / rooms) and priority budgeting:
-
-- **Spatial Grid:** `32m × 32m` cells over $(X, Z)$.
-- **Visibility Hysteresis:** Enter AOI at `96m`, exit AOI at `112m` (prevents spawn/despawn churn when strafing along a boundary).
-- **Dynamic Priority & Rate-Decaying Tiers:**
-  - **Tier 0 (Party / Raid / Current Target):** Highest priority, full send rate (`20–30 Hz`).
-  - **Tier 1 (Nearby Moving, `< 25m`):** High priority (`10–15 Hz`).
-  - **Tier 2 (Mid-Range or Idle, `25m–96m`):** Low priority (`2–5 Hz` or change-only).
-  - **Hard Visible Cap per Client:** Closest ~80–120 non-party players prioritized under extreme crowds, guaranteeing bounded per-client bandwidth and frame time.
+- **Fixed Simulation & Replication Rate:** **`30 Hz`** (`sim_tick_duration() = 1/30 s`) on both server and client `FixedUpdate`, advertised explicitly via `ReplicationMetadata::new(sim_tick_duration())`.
+- **Decoupled Headless Server I/O Loop:** `mmo-server` wakes its Bevy `Main` schedule at `SERVER_IO_POLL_INTERVAL` (`4 ms`) to service non-blocking UDP sockets and `Ping`/`Pong` promptly without artificial sleep latency, while `FixedUpdate` physics and `lightyear` replication remain strictly locked at `30 Hz`.
+- **Change-Driven Idle Bandwidth Suppression:** `mmo-sim` updates `CharacterState` via `set_if_neq`, so grounded stationary players trigger zero `Changed<CharacterState>` events and emit zero replication mutation traffic.
 
 ---
 
-## 5. Multi-Zone Handoff & Border Ghosts (Phase 5+)
+## 4. Spatial Interest Management (AOI) — Phase 4+
 
-`lightyear` manages a single Client ↔ Zone Server connection cleanly; Option 3 Distributed Zones layer on top via two lightweight mechanisms outside `lightyear`:
+Because realms have **no zone layering** (ADR-011), Phase 4 introduces spatial Area-of-Interest (AOI) culling aligned with **`lightyear 0.31` / `bevy_replicon 0.45`'s native capabilities**:
 
-1. **Border Ghost Sync (Zone ↔ Zone over Internal Bus):**
-   - Zones publish lightweight transform updates for entities inside their non-combat border overlap band (~50m) to adjacent zones via an internal pub/sub bus (NATS or Redis Streams).
-   - The receiving Zone Server spawns read-only ghost entities (`Interpolated` only) into its `lightyear` world so players approaching a zone border see neighbors on the other side seamlessly.
-2. **Signed Token Handoff (Border Corridor + Hysteresis):**
-   - Crossing the border by `+8m` triggers `OwnershipEpoch` increment and state transfer from Zone A → Zone B.
-   - Zone A sends a reliable `ZoneHandoff` message with a short-lived signed token and Zone B's address; the client seamlessly disconnects/reconnects its `lightyear` session to Zone B (with zero combat interruption since borders are non-combat corridors).
+- **Primary Mechanism (`ClientVisibility` + Spatial Index):** Maintain a spatial index on the server and toggle per-client entity visibility via `bevy_replicon`'s `ClientVisibility` with enter/exit hysteresis so clients only receive nearby entities (plus a prioritized cap on maximum visible players in extreme crowds, always keeping party/guild/targets visible).
+- **Idle Suppression First:** Combined with `set_if_neq` idle suppression, stationary capital-city crowds already generate near-zero ongoing mutation bandwidth.
+- **Measured Optimization:** Exact cell dimensions, visibility radii, and whether additional per-tier update throttling is needed will be investigated and validated against `lightyear 0.31`'s APIs and the 100+ bot benchmark during Phase 4 rather than over-specified upfront.
+
+---
+
+## 5. Multi-Zone Handoff & Border Ghosts (Phase 6+)
+
+Option 3 Distributed Zones layer cleanly over `lightyear` Netcode/UDP via two mechanisms outside `lightyear`:
+
+1. **Border Ghost Sync (Zone ↔ Zone via Real-Time Broker):**
+   - Zones publish lightweight transform updates for entities inside their non-combat border overlap band over the realm's real-time broker (candidate options: **Valkey** or **NATS**).
+   - The adjacent Zone Server spawns read-only ghost entities (`Interpolated` only) into its `lightyear` world so players approaching a zone line see neighbors across the border seamlessly.
+2. **Signed `ConnectToken` Handoff (Non-Combat Border Corridor + Hysteresis):**
+   - Crossing the border past the hysteresis buffer triggers an `OwnershipEpoch`-fenced entity state transfer from Zone A → Zone B.
+   - Zone A sends a reliable `ZoneHandoff` control message containing Zone B's address and a short-lived signed Netcode `ConnectToken`; the client switches its `lightyear` connection cleanly to Zone B with zero combat disruption.
