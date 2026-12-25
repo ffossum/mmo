@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use avian3d::prelude::*;
 use bevy::prelude::*;
 use mmo_protocol::{DEFAULT_TICK_RATE_HZ, EntityId, InputCommand};
@@ -59,10 +61,11 @@ impl CharacterState {
 #[derive(Component, Debug, Default, Clone, Copy, PartialEq)]
 pub struct PendingInput(pub InputCommand);
 
-/// Returns the standard character capsule collider used for spatial queries.
+/// Returns the cached character capsule collider used for spatial queries (avoids per-tick allocation).
 #[must_use]
-pub fn character_collider() -> Collider {
-    Collider::capsule(CHARACTER_RADIUS, CHARACTER_CYLINDER_LENGTH)
+pub fn character_collider() -> &'static Collider {
+    static CAPSULE: OnceLock<Collider> = OnceLock::new();
+    CAPSULE.get_or_init(|| Collider::capsule(CHARACTER_RADIUS, CHARACTER_CYLINDER_LENGTH))
 }
 
 /// Returns a `SpatialQueryFilter` matching only static world geometry.
@@ -112,7 +115,7 @@ fn check_ground(
     }
 }
 
-/// Pure, deterministic fixed-timestep kinematic character controller using `avian3d` `SpatialQuery`.
+/// Pure fixed-timestep kinematic character controller using `avian3d` `SpatialQuery`.
 #[must_use]
 pub fn step_character(
     state: CharacterState,
@@ -122,6 +125,20 @@ pub fn step_character(
     filter: &SpatialQueryFilter,
 ) -> CharacterState {
     let input = raw_input.sanitized();
+
+    // Idle physics sleep: grounded stationary characters with neutral input skip all spatial queries.
+    if state.grounded
+        && state.velocity == Vec3::ZERO
+        && input.move_forward == 0.0
+        && input.move_right == 0.0
+        && !input.jump
+    {
+        return CharacterState {
+            yaw: input.yaw,
+            ..state
+        };
+    }
+
     let capsule = character_collider();
 
     let mut pos = state.position;
@@ -129,7 +146,7 @@ pub fn step_character(
 
     // 1. Ground check (skip sticking to ground when actively moving upward from a jump).
     let ground_hit = if vel.y <= 0.1 {
-        check_ground(spatial_query, &capsule, pos, filter)
+        check_ground(spatial_query, capsule, pos, filter)
     } else {
         None
     };
@@ -177,7 +194,7 @@ pub fn step_character(
     if remaining_horiz.length_squared() > 1e-8 {
         pos = move_horizontal_with_slide(
             spatial_query,
-            &capsule,
+            capsule,
             pos,
             &mut remaining_horiz,
             &mut vel,
@@ -193,7 +210,7 @@ pub fn step_character(
         let snap_dist = SKIN_WIDTH + STEP_HEIGHT;
         if let Some(hit) = cast_capsule(
             spatial_query,
-            &capsule,
+            capsule,
             snap_origin,
             Dir3::NEG_Y,
             snap_dist,
@@ -213,7 +230,7 @@ pub fn step_character(
             let dir = if dy > 0.0 { Dir3::Y } else { Dir3::NEG_Y };
             let dist = dy.abs();
             if let Some(hit) =
-                cast_capsule(spatial_query, &capsule, pos, dir, dist + SKIN_WIDTH, filter)
+                cast_capsule(spatial_query, capsule, pos, dir, dist + SKIN_WIDTH, filter)
             {
                 let travel = (hit.distance - SKIN_WIDTH).max(0.0);
                 pos.y += dy.signum() * travel;

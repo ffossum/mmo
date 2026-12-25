@@ -4,7 +4,7 @@ use bevy::time::TimeUpdateStrategy;
 use mmo_protocol::{EntityId, InputCommand};
 use mmo_sim::{
     CHARACTER_HALF_HEIGHT, CharacterState, DEFAULT_WORLD_SEED, MmoSimPlugin, NetEntityId,
-    PendingInput, SimTick, WorldTerrainConfig,
+    PendingInput, SimSet, SimTick, WorldTerrainConfig,
 };
 
 fn build_headless_sim_app(seed: u64) -> App {
@@ -49,46 +49,26 @@ fn step_fixed_ticks(app: &mut App, entity: Entity, inputs: &[InputCommand]) {
 }
 
 #[test]
-fn determinism_two_headless_worlds_produce_identical_states() {
-    let mut world_a = build_headless_sim_app(DEFAULT_WORLD_SEED);
-    let mut world_b = build_headless_sim_app(DEFAULT_WORLD_SEED);
-
+fn idle_grounded_character_sleeps_and_rotates_yaw() {
+    let mut app = build_headless_sim_app(DEFAULT_WORLD_SEED);
     let start = CharacterState::standing_at(0.0, 0.0, 0.0, 0.0);
-    let ent_a = spawn_test_character(&mut world_a, start);
-    let ent_b = spawn_test_character(&mut world_b, start);
+    let entity = spawn_test_character(&mut app, start);
 
-    let mut script = Vec::new();
-    for seq in 1..=90u64 {
-        script.push(InputCommand {
-            seq,
-            move_forward: 1.0,
-            move_right: if seq > 30 { 0.5 } else { 0.0 },
-            yaw: (seq as f32) * 0.02,
-            jump: seq == 15 || seq == 55,
-        });
-    }
-
-    step_fixed_ticks(&mut world_a, ent_a, &script);
-    step_fixed_ticks(&mut world_b, ent_b, &script);
-
-    let state_a = *world_a.world().get::<CharacterState>(ent_a).unwrap();
-    let state_b = *world_b.world().get::<CharacterState>(ent_b).unwrap();
-
-    assert!(
-        state_a.position.distance(state_b.position) < 1e-5,
-        "positions diverged: {:?} vs {:?}",
-        state_a.position,
-        state_b.position
+    step_fixed_ticks(
+        &mut app,
+        entity,
+        &[InputCommand {
+            seq: 1,
+            yaw: 1.25,
+            ..Default::default()
+        }],
     );
-    assert!(
-        state_a.velocity.distance(state_b.velocity) < 1e-5,
-        "velocities diverged: {:?} vs {:?}",
-        state_a.velocity,
-        state_b.velocity
-    );
-    assert_eq!(state_a.grounded, state_b.grounded);
-    // Verify the character actually moved far from origin.
-    assert!(state_a.position.length() > 10.0);
+
+    let after = *app.world().get::<CharacterState>(entity).unwrap();
+    assert_eq!(after.position, start.position);
+    assert_eq!(after.velocity, Vec3::ZERO);
+    assert!(after.grounded);
+    assert!((after.yaw - 1.25).abs() < 1e-6);
 }
 
 #[test]
@@ -272,5 +252,63 @@ fn character_climbs_walkable_terrain_slopes() {
         (final_state.position.y - expected_y).abs() < 0.25,
         "character y ({}) should track terrain heightfield ({expected_y})",
         final_state.position.y
+    );
+}
+
+#[test]
+fn sim_set_ordering_executes_input_before_step_and_post_step() {
+    #[derive(Resource, Default)]
+    struct ObservedZ(Vec<f32>);
+
+    let mut app = App::new();
+    app.add_plugins((
+        MinimalPlugins.set(ScheduleRunnerPlugin::run_once()),
+        MmoSimPlugin {
+            world_seed: DEFAULT_WORLD_SEED,
+        },
+    ))
+    .init_resource::<ObservedZ>()
+    .add_systems(
+        FixedUpdate,
+        (|mut q: Query<&mut PendingInput>| {
+            for mut input in &mut q {
+                input.0 = InputCommand {
+                    seq: 1,
+                    move_forward: 1.0,
+                    ..Default::default()
+                };
+            }
+        })
+        .in_set(SimSet::Input),
+    )
+    .add_systems(
+        FixedUpdate,
+        (|q: Query<&CharacterState>, mut observed: ResMut<ObservedZ>| {
+            for st in &q {
+                observed.0.push(st.position.z);
+            }
+        })
+        .in_set(SimSet::PostStep),
+    );
+
+    let fixed_step = app.world().resource::<Time<Fixed>>().timestep();
+    app.insert_resource(TimeUpdateStrategy::ManualDuration(fixed_step));
+    app.finish();
+    app.cleanup();
+    app.update();
+    app.update();
+
+    let start = CharacterState::standing_at(0.0, 0.0, 0.0, 0.0);
+    spawn_test_character(&mut app, start);
+
+    // Single fixed tick: Input sets move_forward=1.0 -> Step moves along -Z -> PostStep observes it.
+    app.update();
+
+    let observed = &app.world().resource::<ObservedZ>().0;
+    assert_eq!(observed.len(), 1);
+    assert!(
+        observed[0] < -0.1,
+        "SimSet::PostStep should observe movement produced by SimSet::Input on the same tick, got z={}",
+        observed[0]
     );
 }

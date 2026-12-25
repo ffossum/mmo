@@ -1,6 +1,7 @@
 pub mod movement;
 pub mod terrain;
 
+use avian3d::collider_tree::ColliderTreeSystems;
 use avian3d::prelude::*;
 use bevy::prelude::*;
 use mmo_protocol::Tick;
@@ -15,6 +16,17 @@ pub use terrain::{
     DEFAULT_WORLD_SEED, StaticObstacle, WorldObstacle, WorldTerrain, WorldTerrainConfig,
     spawn_world_geometry,
 };
+
+/// Ordered simulation stages in `FixedUpdate` shared by `mmo-server`, `mmo-client`, and `lightyear`.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SimSet {
+    /// Populate `PendingInput` before character movement runs.
+    Input,
+    /// Execute `step_character` for entities carrying `PendingInput` and sync `Transform`.
+    Step,
+    /// Post-movement hooks (tick counter advancement, AOI updates, telemetry, visual sync).
+    PostStep,
+}
 
 /// Monotonically increasing simulation tick counter incremented every `FixedUpdate`.
 #[derive(Resource, Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -36,15 +48,43 @@ impl Default for MmoSimPlugin {
 
 impl Plugin for MmoSimPlugin {
     fn build(&self, app: &mut App) {
-        app.add_plugins(PhysicsPlugins::default())
-            .insert_resource(Time::<Fixed>::from_hz(f64::from(SIM_TICK_RATE_HZ)))
-            .insert_resource(WorldTerrainConfig::new(self.world_seed))
-            .insert_resource(SimTick::default())
-            .add_systems(Startup, spawn_world_geometry)
-            .add_systems(
-                FixedUpdate,
-                (step_characters_system, advance_sim_tick).chain(),
-            );
+        // Register only the minimal avian3d spatial-query plugin subset.
+        // Dynamic solver, joints, forces, narrowphase, broadphase pair generation, and
+        // physics interpolation are intentionally omitted until dynamic bodies are needed.
+        app.add_plugins((
+            PhysicsSchedulePlugin::new(FixedPostUpdate),
+            ColliderHierarchyPlugin,
+            ColliderTransformPlugin::new(FixedPostUpdate),
+            ColliderBackendPlugin::<Collider>::new(FixedPostUpdate),
+            ColliderTreePlugin::<Collider>::default(),
+            SpatialQueryPlugin::new(FixedPostUpdate),
+            PhysicsTransformPlugin::new(FixedPostUpdate),
+        ))
+        // Without BroadPhaseCorePlugin/SolverSchedulePlugin, explicitly anchor the collider tree
+        // maintenance sets into PhysicsStepSystems so PhysicsSchedule has unambiguous ordering.
+        .configure_sets(
+            PhysicsSchedule,
+            (
+                ColliderTreeSystems::UpdateAabbs,
+                ColliderTreeSystems::BeginOptimize,
+            )
+                .chain()
+                .in_set(PhysicsStepSystems::BroadPhase),
+        )
+        .configure_sets(
+            PhysicsSchedule,
+            ColliderTreeSystems::EndOptimize.in_set(PhysicsStepSystems::Solver),
+        )
+        .insert_resource(Time::<Fixed>::from_hz(f64::from(SIM_TICK_RATE_HZ)))
+        .insert_resource(WorldTerrainConfig::new(self.world_seed))
+        .insert_resource(SimTick::default())
+        .configure_sets(
+            FixedUpdate,
+            (SimSet::Input, SimSet::Step, SimSet::PostStep).chain(),
+        )
+        .add_systems(Startup, spawn_world_geometry)
+        .add_systems(FixedUpdate, step_characters_system.in_set(SimSet::Step))
+        .add_systems(FixedUpdate, advance_sim_tick.in_set(SimSet::PostStep));
     }
 }
 
