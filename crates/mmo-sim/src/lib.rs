@@ -13,8 +13,8 @@ pub use movement::{
     step_character, world_static_filter,
 };
 pub use terrain::{
-    DEFAULT_WORLD_SEED, StaticObstacle, WorldObstacle, WorldTerrain, WorldTerrainConfig,
-    spawn_world_geometry,
+    DEFAULT_WORLD_SEED, SPAWN_RING_RADIUS, SPAWN_RING_SLOTS, StaticObstacle, WorldObstacle,
+    WorldTerrain, WorldTerrainConfig, spawn_world_geometry,
 };
 
 /// Ordered simulation stages in `FixedUpdate` shared by `mmo-server`, `mmo-client`, and `lightyear`.

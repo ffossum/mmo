@@ -2,8 +2,7 @@ use std::net::SocketAddr;
 
 use bevy::app::ScheduleRunnerPlugin;
 use bevy::prelude::*;
-use mmo_protocol::sim_tick_duration;
-use mmo_server::{MmoServerConfig, MmoServerPlugin};
+use mmo_server::{MmoServerConfig, MmoServerPlugin, SERVER_IO_POLL_INTERVAL};
 
 fn main() {
     tracing_subscriber::fmt()
@@ -22,7 +21,7 @@ fn main() {
 
     App::new()
         .add_plugins((
-            MinimalPlugins.set(ScheduleRunnerPlugin::run_loop(sim_tick_duration())),
+            MinimalPlugins.set(ScheduleRunnerPlugin::run_loop(SERVER_IO_POLL_INTERVAL)),
             MmoServerPlugin { config },
         ))
         .run();

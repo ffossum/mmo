@@ -49,7 +49,9 @@ crates/
   - Server: `cargo run -p mmo-server`
   - Client: `cargo run -p mmo-client`
 
-## 6. Coding Conventions
+## 6. Coding Conventions & Engineering Priorities
+- **No hacks or workarounds:** Never solve issues with quick workarounds or hacks. Always choose the most correct, clean solution even if it requires a larger rework.
+- **Priorities:** Prioritize **code maintainability** first, with **performance** as a close second.
 - Prefer small, focused modules and pure functions for simulation logic so unit tests run fast without networking or graphics.
 - Keep `AGENTS.md` strictly **under 150 lines**.
 - Do not add new workspace dependencies without noting the rationale in `DECISION_LOG.md` if it introduces an architectural commitment.

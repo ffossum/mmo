@@ -50,21 +50,22 @@ Sequential, verifiable engineering phases evolving from a clean Rust/Bevy techni
 
 ---
 
-## [ ] Phase 3: Playable 3D Geometric Client (PoC Milestone Complete)
+## [x] Phase 3: Playable 3D Geometric Client (PoC Milestone Complete)
 **Goal:** Deliver the complete visual & interactive tech PoC: native desktop Bevy 3D client rendering the simple geometric landscape and capsule characters with Classic WoW–style controls, smooth `lightyear` CSP/correction, remote interpolation, and debug HUD.
 **Dependencies:** Phase 2.
-**Key Deliverables:**
+**Completed Deliverables:**
 - `crates/mmo-client`:
-  - Procedural 3D terrain mesh generated directly from `WorldTerrainConfig::sample_height(x, z)` (vertex-shaded by elevation/slope) + geometric obstacle meshes matching `WorldTerrainConfig::static_obstacles()`.
-  - Geometric character visuals: colored capsule matching `0.4m` radius / `1.0m` cylinder height + front facing visor/box + simple nameplate/color identity.
-  - Classic WoW–style third-person orbit camera (scroll zoom, LMB independent orbit, RMB camera + character yaw turn, WASD + Space).
-  - Visual smoothing (`lightyear` `Correction` / `FrameInterpolation`) for predicted player and buffered interpolation for remote players.
-  - Toggleable `F3` debug HUD (RTT, tick offset, entity count, optional server-confirmed wireframe ghost).
-**Definition of Done:**
-- `cargo fmt --all -- --check`
-- `cargo clippy --workspace --all-targets -- -D warnings`
-- `cargo test --workspace` passes.
-- Manual smoke test: launch `cargo run -p mmo-server` and 2 instances of `cargo run -p mmo-client`; both geometric characters run, jump, climb hills, collide with obstacles, and see each other move smoothly across the landscape.
+  - `src/world.rs`: procedural 3D terrain `Mesh` sampled directly from `WorldTerrainConfig::sample_height(x, z)` (checkered central plaza + slope/elevation-shaded rolling hills) + geometric cuboid obstacle meshes + directional sun shadows & `GlobalAmbientLight`.
+  - `src/characters.rs`: colored capsule characters (`0.4m` radius / `1.0m` cylinder) with front facing visor & backpack accent, 30 Hz `FixedUpdate` frame interpolation (`overstep_fraction`) + exponential visual rollback error decay, smooth remote `Interpolated` rendering, and `F4` logical ghost toggle.
+  - `src/camera.rs` & `src/input.rs`: Classic WoW third-person orbit camera (scroll zoom, terrain floor clearance, LMB orbit, RMB turn + strafe, LMB+RMB run, A/D turn, Q/E strafe, frame-latched Space jump).
+  - `src/hud.rs` & `src/net.rs`: `F3` telemetry HUD (connection status, RTT, zone/session/entity IDs, position/speed/grounded, remote player names), deferred initial connect past shader compilation, 15 s Netcode timeout, and manual `R` reconnect.
+- `crates/mmo-sim` & `crates/mmo-server`: 12-slot obstacle-free circular spawn ring (`WorldTerrainConfig::spawn_point_for_slot`), decoupled `4 ms` server I/O poll cadence (`SERVER_IO_POLL_INTERVAL`) keeping `FixedUpdate` & `ReplicationMetadata` strictly at 30 Hz.
+**Definition of Done (Verified):**
+- `cargo fmt --all -- --check` — passed.
+- `cargo clippy --workspace --all-targets -- -D warnings` — passed (0 warnings).
+- `cargo test --workspace` — passed (`13/13`: `1/1` `mmo-client`, `3/3` `mmo-protocol`, `2/2` `mmo-server` networking, `7/7` `mmo-sim` including 12-slot spawn ring clearance).
+- `cargo tree -p mmo-server` — verified zero `bevy_render` or `bevy_winit` dependencies.
+- Manual 2-client smoke test — verified live on macOS (`mmo-server` + 2 `mmo-client` instances: movement, jumping, hills, obstacles, camera controls, mutual visibility, ~10–15 ms localhost RTT, and reconnects).
 
 ---
 

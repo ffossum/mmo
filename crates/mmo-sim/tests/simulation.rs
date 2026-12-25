@@ -4,7 +4,7 @@ use bevy::time::TimeUpdateStrategy;
 use mmo_protocol::{EntityId, InputCommand};
 use mmo_sim::{
     CHARACTER_HALF_HEIGHT, CharacterState, DEFAULT_WORLD_SEED, MmoSimPlugin, NetEntityId,
-    PendingInput, SimSet, SimTick, WorldTerrainConfig,
+    PendingInput, SPAWN_RING_SLOTS, SimSet, SimTick, WorldTerrainConfig,
 };
 
 fn build_headless_sim_app(seed: u64) -> App {
@@ -296,4 +296,39 @@ fn sim_set_ordering_executes_input_before_step_and_post_step() {
         "SimSet::PostStep should observe movement produced by SimSet::Input on the same tick, got z={}",
         observed[0]
     );
+}
+
+#[test]
+fn all_spawn_ring_slots_are_free_of_obstacles_and_can_move() {
+    let mut app = build_headless_sim_app(DEFAULT_WORLD_SEED);
+    let config = WorldTerrainConfig::new(DEFAULT_WORLD_SEED);
+
+    for slot in 0..SPAWN_RING_SLOTS {
+        let spawn = config.spawn_point_for_slot(slot);
+        let start = CharacterState::standing_at(spawn.x, spawn.y, spawn.z, 0.0);
+        let entity = spawn_test_character(&mut app, start);
+
+        // Move forward for 6 ticks (~1.4m) — should advance freely with zero obstruction.
+        let run = vec![
+            InputCommand {
+                move_forward: 1.0,
+                ..Default::default()
+            };
+            6
+        ];
+        step_fixed_ticks(&mut app, entity, &run);
+
+        let after = *app.world().get::<CharacterState>(entity).unwrap();
+        assert!(
+            after.grounded,
+            "spawn slot {slot} at {spawn:?} should remain grounded"
+        );
+        assert!(
+            after.position.z < start.position.z - 1.0,
+            "spawn slot {slot} at {spawn:?} appears obstructed (start={:?}, after={:?})",
+            start.position,
+            after.position
+        );
+        app.world_mut().despawn(entity);
+    }
 }

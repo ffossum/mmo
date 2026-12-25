@@ -7,10 +7,14 @@ use lightyear::prelude::input::native::{ActionState, InputMarker};
 use lightyear::prelude::*;
 use mmo_protocol::{
     CharacterState, ClientHello, ControlChannel, DEFAULT_SERVER_PORT, DEV_PRIVATE_KEY,
-    InputCommand, MmoProtocolPlugin, PROTOCOL_ID, PROTOCOL_VERSION, ServerWelcome,
-    sim_tick_duration,
+    InputCommand, MmoProtocolPlugin, NETCODE_CLIENT_TIMEOUT_SECS, NETCODE_TOKEN_EXPIRE_SECS,
+    PROTOCOL_ID, PROTOCOL_VERSION, ServerWelcome, sim_tick_duration,
 };
 use mmo_sim::{DEFAULT_WORLD_SEED, MmoSimPlugin, PendingInput, SimSet};
+
+/// Wait a few rendered frames before opening the Netcode handshake so initial GPU shader/pipeline
+/// compilation does not stall keepalives during the first connect attempt.
+const INITIAL_CONNECT_DELAY_FRAMES: u8 = 6;
 
 /// Configuration for the client's `lightyear` connection.
 #[derive(Resource, Debug, Clone)]
@@ -46,6 +50,22 @@ pub struct LocalPlayerEntity(pub Option<Entity>);
 #[derive(Resource, Debug, Default, Clone)]
 pub struct ReceivedWelcome(pub Option<ServerWelcome>);
 
+/// Defers the initial connection handshake until the first few render frames complete.
+#[derive(Resource, Debug)]
+struct PendingInitialConnect {
+    frames_remaining: u8,
+    triggered: bool,
+}
+
+impl Default for PendingInitialConnect {
+    fn default() -> Self {
+        Self {
+            frames_remaining: INITIAL_CONNECT_DELAY_FRAMES,
+            triggered: false,
+        }
+    }
+}
+
 /// Marker component for the client's `NetcodeClient` / `UdpIo` connection entity.
 #[derive(Component, Debug, Default)]
 pub struct ClientConnectionEntity;
@@ -70,21 +90,29 @@ impl Plugin for MmoClientNetPlugin {
         .init_resource::<DesiredInput>()
         .init_resource::<LocalPlayerEntity>()
         .init_resource::<ReceivedWelcome>()
-        .add_systems(Startup, spawn_and_connect_client)
+        .init_resource::<PendingInitialConnect>()
         .add_systems(
             FixedPreUpdate,
             write_local_client_input.in_set(InputSystems::WriteClientInputs),
         )
         .add_systems(FixedUpdate, apply_predicted_inputs.in_set(SimSet::Input))
-        .add_systems(Update, receive_server_welcome)
+        .add_systems(
+            Update,
+            (
+                deferred_initial_connect,
+                handle_manual_reconnect,
+                receive_server_welcome,
+            ),
+        )
         .add_systems(PostUpdate, sync_interpolated_transforms)
         .add_observer(on_client_connected)
+        .add_observer(on_client_disconnected)
         .add_observer(on_predicted_player_added)
         .add_observer(on_interpolated_player_added);
     }
 }
 
-fn spawn_and_connect_client(mut commands: Commands, config: Res<ClientNetConfig>) {
+fn spawn_client_connection(commands: &mut Commands, config: &ClientNetConfig) -> Entity {
     let auth = Authentication::Manual {
         server_addr: config.server_addr,
         client_id: config.client_id,
@@ -92,8 +120,13 @@ fn spawn_and_connect_client(mut commands: Commands, config: Res<ClientNetConfig>
         protocol_id: PROTOCOL_ID,
     };
 
-    let netcode_client =
-        NetcodeClient::new(auth, NetcodeConfig::default()).expect("valid dev NetcodeClient");
+    let netcode_config = NetcodeConfig {
+        client_timeout_secs: NETCODE_CLIENT_TIMEOUT_SECS,
+        token_expire_secs: NETCODE_TOKEN_EXPIRE_SECS,
+        ..default()
+    };
+
+    let netcode_client = NetcodeClient::new(auth, netcode_config).expect("valid dev NetcodeClient");
 
     let mut link = Link::default();
     if let Some(cond_cfg) = &config.link_conditioner {
@@ -114,6 +147,41 @@ fn spawn_and_connect_client(mut commands: Commands, config: Res<ClientNetConfig>
     commands.trigger(Connect {
         entity: client_entity,
     });
+    client_entity
+}
+
+fn deferred_initial_connect(
+    mut commands: Commands,
+    config: Res<ClientNetConfig>,
+    mut pending: ResMut<PendingInitialConnect>,
+) {
+    if pending.triggered {
+        return;
+    }
+    if pending.frames_remaining > 0 {
+        pending.frames_remaining -= 1;
+        return;
+    }
+    pending.triggered = true;
+    spawn_client_connection(&mut commands, &config);
+}
+
+fn handle_manual_reconnect(
+    mut commands: Commands,
+    keys: Option<Res<ButtonInput<KeyCode>>>,
+    config: Res<ClientNetConfig>,
+    disconnected: Query<Entity, (With<ClientConnectionEntity>, With<Disconnected>)>,
+) {
+    let Some(keys) = keys else {
+        return;
+    };
+    if !keys.just_pressed(KeyCode::KeyR) {
+        return;
+    }
+    if let Ok(old_entity) = disconnected.single() {
+        commands.entity(old_entity).despawn();
+        spawn_client_connection(&mut commands, &config);
+    }
 }
 
 fn on_client_connected(
@@ -127,6 +195,15 @@ fn on_client_connected(
             display_name: config.display_name.clone(),
         });
     }
+}
+
+fn on_client_disconnected(
+    _trigger: On<Add<Disconnected>>,
+    mut local_player: ResMut<LocalPlayerEntity>,
+    mut welcome: ResMut<ReceivedWelcome>,
+) {
+    local_player.0 = None;
+    welcome.0 = None;
 }
 
 fn receive_server_welcome(

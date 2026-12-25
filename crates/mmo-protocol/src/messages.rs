@@ -10,6 +10,9 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const PROTOCOL_ID: u64 = 0x4D4D_4F5F_5631_0001;
 pub const DEFAULT_TICK_RATE_HZ: u16 = 30;
 pub const DEFAULT_SERVER_PORT: u16 = 5000;
+/// Generous Netcode idle timeout (seconds) so debug builds & initial shader compilation never spuriously disconnect.
+pub const NETCODE_CLIENT_TIMEOUT_SECS: i32 = 15;
+pub const NETCODE_TOKEN_EXPIRE_SECS: i32 = 60;
 
 /// Development-only Netcode private key for local testing and PoC.
 /// Production deployments must issue per-session signed `ConnectToken`s from an Auth service.

@@ -1,4 +1,5 @@
 use std::net::{Ipv4Addr, SocketAddr};
+use std::time::Duration;
 
 use bevy::prelude::*;
 use bevy::state::app::StatesPlugin;
@@ -7,10 +8,18 @@ use lightyear::prelude::server::*;
 use lightyear::prelude::*;
 use mmo_protocol::{
     CharacterState, ClientHello, ControlChannel, DEFAULT_SERVER_PORT, DEFAULT_TICK_RATE_HZ,
-    DEV_PRIVATE_KEY, EntityId, InputCommand, MmoProtocolPlugin, NetEntityId, PROTOCOL_ID,
-    PROTOCOL_VERSION, PlayerAppearance, ServerWelcome, SessionId, ZoneId, sim_tick_duration,
+    DEV_PRIVATE_KEY, EntityId, InputCommand, MmoProtocolPlugin, NETCODE_CLIENT_TIMEOUT_SECS,
+    NetEntityId, PROTOCOL_ID, PROTOCOL_VERSION, PlayerAppearance, ServerWelcome, SessionId, ZoneId,
+    sim_tick_duration,
 };
 use mmo_sim::{DEFAULT_WORLD_SEED, MmoSimPlugin, PendingInput, SimSet, WorldTerrainConfig};
+
+/// Wake-up interval for the headless server's main Bevy schedule (UDP I/O, pings, and messages).
+///
+/// Kept deliberately faster than `sim_tick_duration()` (30 Hz / 33.3 ms) so incoming packets and
+/// ping/pong responses are serviced promptly without artificial sleep latency, while `FixedUpdate`
+/// physics and `lightyear` replication remain strictly locked at 30 Hz.
+pub const SERVER_IO_POLL_INTERVAL: Duration = Duration::from_millis(4);
 
 /// Configuration for a headless MMO Zone Server instance.
 #[derive(Resource, Debug, Clone)]
@@ -87,6 +96,7 @@ impl Plugin for MmoServerPlugin {
         })
         .add_plugins(MmoProtocolPlugin)
         .add_plugins(MmoSimPlugin { world_seed })
+        .insert_resource(ReplicationMetadata::new(sim_tick_duration()))
         .insert_resource(self.config.clone())
         .init_resource::<ServerBoundAddr>()
         .init_resource::<ServerIdAllocator>()
@@ -102,6 +112,7 @@ fn spawn_server_endpoint(mut commands: Commands, config: Res<MmoServerConfig>) {
     let netcode_config = NetcodeConfig {
         protocol_id: PROTOCOL_ID,
         private_key: DEV_PRIVATE_KEY,
+        client_timeout_secs: NETCODE_CLIENT_TIMEOUT_SECS,
         ..default()
     };
 
@@ -169,12 +180,9 @@ fn on_client_connected(
     let entity_id = allocator.alloc_entity_id();
     let session_id = allocator.alloc_session_id();
 
-    // Offset initial spawns slightly around the flat central plaza so players don't overlap.
-    let spawn_index = (session_id.raw().saturating_sub(1)) as f32;
-    let spawn_x = (spawn_index - 0.5) * 2.5;
-    let spawn_z = 0.0;
-    let ground_y = terrain.sample_height(spawn_x, spawn_z);
-    let initial_state = CharacterState::standing_at(spawn_x, ground_y, spawn_z, 0.0);
+    // Place players on a bounded, obstacle-free spawn ring in the flat central plaza.
+    let spawn = terrain.spawn_point_for_slot(session_id.raw().saturating_sub(1) as usize);
+    let initial_state = CharacterState::standing_at(spawn.x, spawn.y, spawn.z, 0.0);
 
     let color = player_palette_color(session_id.raw());
     let appearance = PlayerAppearance {

@@ -13,7 +13,8 @@ pub use components::{
 pub use ids::{CharacterId, EntityId, OwnershipEpoch, SessionId, Tick, ZoneId};
 pub use messages::{
     ClientHello, ControlChannel, DEFAULT_SERVER_PORT, DEFAULT_TICK_RATE_HZ, DEV_PRIVATE_KEY,
-    InputCommand, PROTOCOL_ID, PROTOCOL_VERSION, ServerWelcome, sim_tick_duration,
+    InputCommand, NETCODE_CLIENT_TIMEOUT_SECS, NETCODE_TOKEN_EXPIRE_SECS, PROTOCOL_ID,
+    PROTOCOL_VERSION, ServerWelcome, sim_tick_duration,
 };
 
 /// Shared `lightyear` protocol plugin registered identically on `mmo-server` and `mmo-client`

@@ -4,6 +4,8 @@ use bevy::prelude::*;
 use crate::movement::GameLayer;
 
 pub const DEFAULT_WORLD_SEED: u64 = 1337;
+pub const SPAWN_RING_SLOTS: usize = 12;
+pub const SPAWN_RING_RADIUS: f32 = 3.0;
 
 /// Static axis-aligned geometric obstacle placed deterministically on the landscape.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -83,6 +85,17 @@ impl WorldTerrainConfig {
             heights.push(col);
         }
         heights
+    }
+
+    /// Returns a guaranteed obstacle-free ground position `(x, ground_y, z)` on a circular
+    /// spawn ring inside the flat central plaza (`r = 3.0m`, well clear of all static obstacles).
+    #[must_use]
+    pub fn spawn_point_for_slot(&self, slot: usize) -> Vec3 {
+        let angle =
+            (slot % SPAWN_RING_SLOTS) as f32 * (std::f32::consts::TAU / SPAWN_RING_SLOTS as f32);
+        let x = SPAWN_RING_RADIUS * angle.cos();
+        let z = SPAWN_RING_RADIUS * angle.sin();
+        Vec3::new(x, self.sample_height(x, z), z)
     }
 
     /// Deterministic simple geometric obstacles around the central plaza.

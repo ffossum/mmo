@@ -1,38 +1,39 @@
 # TASKS.md — Active Phase State
 
 ## Current Focus
-**Active Phase:** Phase 3 — Playable 3D Geometric Client (PoC Milestone Complete) (see [PLAN.md](./PLAN.md))
+**Active Phase:** Phase 4 — Storage Trait (`mmo-storage`), SQLite Persistence & Dynamic Priority AOI (see [PLAN.md](./PLAN.md))
 
 ## Checklist
 
-### 1. Procedural 3D Terrain & Obstacle Rendering (`crates/mmo-client/src/world.rs`)
-- [ ] Generate procedural 3D terrain `Mesh` directly from `WorldTerrainConfig::sample_height(x, z)` with vertex coloring by elevation/slope and flat lighting/directional sun so hills and central plaza are visually clear
-- [ ] Spawn geometric cuboid meshes matching `WorldTerrainConfig::static_obstacles()` (blocking wall, low walkable step, plaza pillars)
-- [ ] Add ambient + directional lighting and sky clear color
+### 1. Storage Crate (`crates/mmo-storage`)
+- [ ] Add `crates/mmo-storage` to root `Cargo.toml` workspace members (with `async-trait`, `sqlx` SQLite or `rusqlite` — evaluate cleanest maintainable async SQLite driver with zero unnecessary bloat)
+- [ ] Define `CharacterRecord`, `CharacterSaveState`, `NewCharacter`, `StorageError`, and `CharacterRepository` async trait with `OwnershipEpoch` fencing in `crates/mmo-storage/src/lib.rs`
+- [ ] Implement `InMemoryStore` in `crates/mmo-storage/src/memory.rs`
+- [ ] Implement `SqliteStore` with embedded schema migrations and conditional `WHERE id = ? AND ownership_epoch = ?` fencing in `crates/mmo-storage/src/sqlite.rs`
+- [ ] Add CRUD + `OwnershipEpoch` stale-write rejection tests against both `InMemoryStore` and `SqliteStore` in `crates/mmo-storage/tests/storage.rs`
 
-### 2. Geometric Characters & Smooth Visuals (`crates/mmo-client/src/characters.rs`)
-- [ ] Attach colored capsule mesh (`radius = 0.4`, `cylinder_length = 1.0`) + front facing visor/box to both `Predicted` local player and `Interpolated` remote players based on replicated `PlayerAppearance`
-- [ ] Smooth local `Predicted` visual position/yaw (exponential visual error decay on rollback corrections + frame interpolation between 30 Hz fixed ticks so 60–120 FPS rendering is silky smooth)
-- [ ] Ensure remote `Interpolated` players render smoothly from `lightyear`'s `Interpolated` `CharacterState`
+### 2. Non-Blocking Server Persistence Integration (`crates/mmo-server`)
+- [ ] Bridge `CharacterRepository` into `mmo-server` via background async worker + bounded channels (never blocking the 30 Hz `FixedUpdate` loop)
+- [ ] Load/restore character position & yaw on connect (by `CharacterId` / display name), checkpoint dirty characters periodically, and flush on disconnect / graceful shutdown
+- [ ] Add automated reconnect persistence test in `crates/mmo-server/tests/` verifying position survives disconnect → reconnect
 
-### 3. Classic WoW–Style Third-Person Camera & Input (`crates/mmo-client/src/camera.rs`, `crates/mmo-client/src/input.rs`)
-- [ ] Implement third-person orbit camera following the local player with scroll-wheel zoom
-- [ ] Support Classic WoW mouse controls: RMB drag rotates camera + character `yaw`, LMB drag orbits camera independently around the character
-- [ ] Map `W`/`A`/`S`/`D` (plus `Q`/`E` strafe) and `Space` jump into `DesiredInput` cleanly (handling edge-triggered jump across frames into 30 Hz fixed ticks)
+### 3. 2D Spatial Grid & Dynamic Priority AOI (`crates/mmo-server/src/aoi.rs`)
+- [ ] Implement 2D uniform spatial grid (`32m` cells) with `96m` enter / `112m` exit hysteresis driving `lightyear` per-client entity visibility
+- [ ] Implement distance/movement/idle priority tiers and per-client visible cap (ADR-011: crowded capital cities without layering)
+- [ ] Add automated AOI enter/exit culling integration test in `crates/mmo-server/tests/`
 
-### 4. Debug HUD (`crates/mmo-client/src/hud.rs`)
-- [ ] Add `F3`-toggleable Bevy UI overlay showing connection status, RTT, local/remote entity counts, player position/grounded state, and optional confirmed-state wireframe/ghost indicator
+### 4. Headless 100+ Bot Load Harness
+- [ ] Add headless bot load-test harness (mix of moving and idle grounded city characters) verifying server p95 fixed-tick duration stays `< 16 ms` with 100 concurrent simulated clients
 
-### 5. Phase 3 Verification
+### 5. Phase 4 Verification
 - [ ] Run `cargo fmt --all -- --check`
 - [ ] Run `cargo clippy --workspace --all-targets -- -D warnings`
 - [ ] Run `cargo test --workspace` and verify `cargo tree -p mmo-server` excludes `bevy_render` / `bevy_winit`
-- [ ] Smoke test: launch `cargo run -p mmo-server` + 2 `cargo run -p mmo-client` instances (with distinct `MMO_CLIENT_ID`s) and verify smooth geometric movement, jumping, hill traversal, and mutual visibility
 
 ## Blockers / Open Questions
 - None.
 
 ## Last Session Summary
-- Completed **Phase 2**: integrated `lightyear 0.31.0` across `mmo-protocol`, headless `mmo-server`, and `mmo-client` (with `MmoProtocolPlugin`, `MmoServerPlugin`, and `MmoClientNetPlugin`), removing the superseded custom `JsonCodec` and sharing `CharacterState` / `NetEntityId` / `PlayerAppearance` from `mmo-protocol`.
-- Verified all Phase 2 Definition of Done checks: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `cargo test --workspace` (`3/3` `mmo-protocol`, `6/6` `mmo-sim`, `2/2` `mmo-server` localhost 2-client replication and 100 ms RTT ± 20 ms jitter + 5% loss `LinkConditioner` reconciliation tests), and `cargo tree -p mmo-server` excludes `bevy_render` and `bevy_winit`.
-- Recorded **ADR-014** in `DECISION_LOG.md` documenting required headless `StatesPlugin`, client `PredictionManager` opt-in resource, and `mmo-protocol` client/server feature split.
+- Completed **Phase 3 (Tech PoC Milestone)**: built the full 3D geometric Bevy client (`world.rs`, `characters.rs`, `camera.rs`, `input.rs`, `hud.rs`, `net.rs`) with procedural terrain matching `avian3d`, capsule characters with facing visors, Classic WoW camera/controls, frame interpolation + rollback visual smoothing, `F3`/`F4` debug HUD, deferred connect past shader compilation, 15 s Netcode timeout, and manual `R` reconnect.
+- Fixed obstacle spawn overlap with a 12-slot circular spawn ring (`WorldTerrainConfig::spawn_point_for_slot` + clearance test) and decoupled headless server I/O polling (`4 ms`) from the 30 Hz `FixedUpdate` + `ReplicationMetadata` cadence (dropping localhost RTT from ~30 ms to ~10–15 ms).
+- Verified all automated checks (`cargo fmt`, `cargo clippy -- -D warnings`, `13/13` tests, strictly headless `mmo-server`) and live 2-client macOS smoke test; recorded engineering priority rules in `AGENTS.md` and primed `TASKS.md` for Phase 4.
