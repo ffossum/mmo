@@ -54,6 +54,41 @@ fn idle_grounded_character_sleeps_and_rotates_yaw() {
     let start = CharacterState::standing_at(0.0, 0.0, 0.0, 0.0);
     let entity = spawn_test_character(&mut app, start);
 
+    let state_tick_on_spawn = app
+        .world()
+        .entity(entity)
+        .get_ref::<CharacterState>()
+        .unwrap()
+        .last_changed();
+    let transform_tick_on_spawn = app
+        .world()
+        .entity(entity)
+        .get_ref::<Transform>()
+        .unwrap()
+        .last_changed();
+
+    // Multiple idle ticks on a grounded character must leave CharacterState and Transform
+    // change ticks untouched so lightyear/replicon emit zero replication updates.
+    step_fixed_ticks(&mut app, entity, &[InputCommand::default(); 5]);
+    assert_eq!(
+        app.world()
+            .entity(entity)
+            .get_ref::<CharacterState>()
+            .unwrap()
+            .last_changed(),
+        state_tick_on_spawn,
+        "idle grounded character must not trigger Changed<CharacterState> when state is unchanged"
+    );
+    assert_eq!(
+        app.world()
+            .entity(entity)
+            .get_ref::<Transform>()
+            .unwrap()
+            .last_changed(),
+        transform_tick_on_spawn,
+        "idle grounded character must not trigger Changed<Transform> when state is unchanged"
+    );
+
     step_fixed_ticks(
         &mut app,
         entity,
@@ -63,6 +98,15 @@ fn idle_grounded_character_sleeps_and_rotates_yaw() {
         }],
     );
 
+    assert_ne!(
+        app.world()
+            .entity(entity)
+            .get_ref::<CharacterState>()
+            .unwrap()
+            .last_changed(),
+        state_tick_on_spawn,
+        "rotating yaw must trigger Changed<CharacterState>"
+    );
     let after = *app.world().get::<CharacterState>(entity).unwrap();
     assert_eq!(after.position, start.position);
     assert_eq!(after.velocity, Vec3::ZERO);

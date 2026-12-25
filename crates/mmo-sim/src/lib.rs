@@ -95,9 +95,12 @@ fn step_characters_system(
     let filter = world_static_filter();
     for (mut state, pending_input, mut transform) in &mut query {
         let next = step_character(*state, pending_input.0, SIM_DT, &spatial_query, &filter);
-        *state = next;
-        transform.translation = next.position;
-        transform.rotation = Quat::from_rotation_y(next.yaw);
+        // Only trigger Bevy change detection (and therefore lightyear/replicon network updates)
+        // when the character state actually changed.
+        if state.set_if_neq(next) {
+            transform.translation = next.position;
+            transform.rotation = Quat::from_rotation_y(next.yaw);
+        }
     }
 }
 
