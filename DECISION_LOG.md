@@ -122,3 +122,14 @@ Concise log of major architectural decisions and non-obvious constraints so futu
   2. Locking in the combat model (tab-targeting vs. aimed action combat) and NPC/ability entities *before* AOI ensures visibility culling and the 100-bot benchmark measure realistic server workloads rather than empty capsules.
   3. De-risks game feel and cave/mesh collision geometry earliest, with zero technical dependency on PostgreSQL or AOI.
 - **Constraint:** Phase 4 keeps character state cleanly structured in serializable components keyed by `CharacterId` (not ephemeral Netcode `ClientId`) with `ZoneId` / `OwnershipEpoch` boundaries intact so Phase 5 persistence and Phase 6 handoffs slot in cleanly.
+
+### ADR-018: High-Angled Free-Cursor Action Combat & Movement Model
+- **Date:** 2026-12-26
+- **Status:** Accepted
+- **Decision:** After prototyping both Classic WoW tab-targeting and crosshair/free-cursor action combat, adopt a **high-angled free-cursor action combat & movement model** (inspired by V Rising):
+  1. **Camera & Cursor:** High-angled third-person orbit camera (`~49°` default pitch, centered on the player) with a free visible cursor; holding RMB temporarily hides & locks the cursor (`CursorGrabMode::Locked`) for smooth camera rotation and restores it on release.
+  2. **Movement & Facing:** Camera-relative omni-directional `WASD` at `100%` `RUN_SPEED` (`0.65x` uniformly while casting spells in `mmo-sim`; moving does not interrupt casts—only death or `Esc` cancels). In combat or while casting, the character faces the mouse cursor (or the camera direction while holding RMB); out of combat, the character faces the movement direction when running and stays still when idle.
+  3. **Aimed Skillshots & Buffering:** All abilities (`LMB` / `1`–`5`) aim at the cursor's 3D world projection—covering frontal cleave cones, server-authoritative 30 Hz travelling 3D projectiles (`ProjectileState` with swept capsule + `avian3d` static world collision), and ground-targeted AoEs with live mid-cast aim steering (`UpdateCastAimRequest`) plus a `200 ms` (`6`-tick) server-side input buffer.
+  4. **Enemy Telegraphs & World-Space Feedback:** Hostile NPCs wind up dodgeable ground telegraphs (`EnemyTelegraph`: frontal cones and ground-slam circles) while planted in place; clients render filling ground telegraphs, floating HP bars, and popping combat numbers.
+- **Note on Lag Compensation:** Localhost/LAN skillshots run cleanly without lag compensation; `lightyear_avian3d`'s `LagCompensationPlugin` remains an available follow-up once real internet-RTT testing begins.
+- **Constraint:** Keep universal movement/combat mechanics separate from future class-specific kits (melee combos, dodge rolls, active blocks). Always drain `lightyear 0.31` `MessageReceiver<M>` buffers in `Update` using separate per-type queries (lazy receiver attachment + `Last` schedule clearing).

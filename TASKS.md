@@ -5,22 +5,22 @@
 
 ## Checklist
 
-### 0. Design & Experimentation Setup (Investigate First)
-- [ ] Decide and lock in the core movement & combat style (e.g., Classic WoW tab-targeting vs. aimed action combat, via disposable `exp/...` branch experiments if desired) and record the chosen model in `DECISION_LOG.md`
-- [ ] Determine whether `lightyear_avian3d` lag compensation is needed based on the chosen combat model, and flesh out concrete module/component tasks below before implementing
+### 0. Design & Experimentation Setup (Completed)
+- [x] Decide and lock in the core movement & combat style (high-angled free-cursor action combat, V Rising–inspired) and record the decision in `DECISION_LOG.md` (**ADR-018**)
+- [x] Evaluate `lightyear_avian3d` lag compensation (deferred until real internet-RTT testing; current swept 3D projectiles & telegraphs run cleanly over `avian3d::SpatialQuery`)
 
 ### 1. Identity & Dev Auth Hygiene (`crates/mmo-protocol`, `crates/mmo-server`, `crates/mmo-client`)
 - [ ] Gate `DEV_PRIVATE_KEY` behind an explicit dev-only feature/module so production builds cannot accidentally ship a hardcoded signing key (ADR-016)
 - [ ] Key active player gameplay state by stable `CharacterId` (in-memory until Phase 5 `mmo-storage`) while preserving `ZoneId` and `OwnershipEpoch` boundaries (ADR-017)
 
 ### 2. Core Combat, Stats & Abilities (`crates/mmo-protocol`, `crates/mmo-sim`, `crates/mmo-server`, `crates/mmo-client`)
-- [ ] Define replicated combat/vitals components (health, resources, target/aim intent, cooldowns) and server-authoritative ability resolution
-- [ ] Add client combat input, visual feedback (cast/swing/hit feedback, health bars, HUD), and automated server-authoritative combat tests
+- [x] Define replicated combat components (`UnitFaction`, `CombatVitals`, `CastState`, `EnemyTelegraph`, `CombatCooldowns`, `ProjectileState`) and `CombatChannel` messages with server-authoritative aimed skillshots, `0.65x` cast-while-moving slow, and `200 ms` server-side input buffering
+- [x] Implement high-angle free-cursor camera (RMB cursor-lock orbit), combat-aware cursor/movement facing, client HUD (unit frames, cast bar, action bar, floating HP bars, popping damage/heal numbers), VFX (projectiles, cleave, AoE bursts, filling enemy telegraphs), and automated combat tests
 
 ### 3. NPCs & Basic Loot/Inventory (`crates/mmo-server`, `crates/mmo-client`)
-- [ ] Implement server-authoritative NPCs (spawning, aggro/combat, leashing, death & respawn)
+- [x] Implement server-authoritative NPCs (Training Dummy + 4 hostile NPCs with aggro, `mmo-sim` physics chasing, dodgeable cone/circle attack telegraphs, `26 m` leashing/evade, death & respawn)
 - [ ] Implement minimal in-memory loot drops and player inventory (cleanly serializable for Phase 5 `mmo-storage`)
-- [ ] Add automated NPC aggro/combat/leashing and loot/inventory tests
+- [ ] Add automated loot/inventory and NPC aggro/leash integration tests
 
 ### 4. Cave & Full-Mesh (`Collider::trimesh`) World Geometry (`crates/mmo-sim`, `crates/mmo-client`)
 - [ ] Support static triangle-mesh (`Collider::trimesh`) zone geometry (caves/overhangs and/or heightmap-free mesh landscapes) shared identically between `mmo-sim` and `mmo-client`
@@ -28,14 +28,14 @@
 
 ### 5. Phase 4 Verification
 - [ ] Run `cargo fmt --all -- --check`
-- [ ] Run `cargo clippy --workspace --all-targets -- -D warnings`
+- [ ] Run `cargo clippy --workspace --all-targets --offline -- -D warnings`
 - [ ] Run `cargo test --workspace` and verify `cargo tree -p mmo-server` excludes `bevy_render` / `bevy_winit`
 - [ ] Run live 2-client localhost smoke test covering movement, combat against NPCs, loot/inventory, and cave/mesh traversal
 
 ## Blockers / Open Questions
-- Movement & combat model (tab-targeting vs. aimed action combat) is intentionally open for experimentation in Task 0.1 before committing to combat protocol details.
+- None.
 
 ## Last Session Summary
-- Completed and committed **Phase 3 (Tech PoC Milestone)** (`f98b6ff`) plus `set_if_neq` idle change-detection fix (`aa04d26`) and ADR-015/ADR-016 refinements (`ead3e7b`).
-- Recorded **ADR-017**: swapped Phase 4 and Phase 5 so the Core Gameplay Vertical Slice runs next on a single Zone Server (locking in combat, NPCs, inventory, and cave/mesh geometry before designing PostgreSQL migrations, Spatial AOI, and the 100-bot benchmark in Phase 5).
-- Reset `TASKS.md` for Phase 4; ready to experiment on combat/movement or start Phase 4 tasks.
+- Prototyped both Classic WoW tab-targeting and crosshair/free-cursor action combat, locked in the **high-angled free-cursor action combat & movement model (ADR-018)**, fast-forward merged into `main` (`afcab95`), and deleted the temporary `exp/*` branches.
+- Implemented server-authoritative aimed skillshots (cleave cone, swept 3D projectiles, ground AoEs with live mid-cast steering), `200 ms` server-side input buffering, omni-directional `WASD` + `0.65x` cast movement slow, combat-aware cursor/camera/movement facing, RMB cursor-lock camera orbit, dodgeable enemy cone/circle telegraphs, and world-space floating HP bars & damage numbers.
+- Verified cleanly on `main`: `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), headless `mmo-server`, and **24/24** workspace tests passing. Remaining Phase 4 work: dev-key gating & `CharacterId` state keying, in-memory loot/inventory, and `Collider::trimesh` cave/mesh geometry.

@@ -54,9 +54,11 @@ For the initial tech PoC, both server and client construct the same procedural l
   - Chunked heightfields combined with static `Collider::trimesh` props/structures/caves, **or**
   - **Entire landscapes modeled purely as static triangle meshes (`Collider::trimesh`) with no heightmap at all**.
 
-### PoC Client Visuals & Camera (`mmo-client`)
-- **Characters:** Colored capsule matching the `0.4m` radius / `1.0m` cylinder collider + front facing visor + backpack accent, driven by a dedicated visual rig entity with 30 Hz frame interpolation (`overstep_fraction`) and exponential rollback error decay.
-- **Camera:** Third-person orbit camera with scroll zoom and terrain clearance; exact combat/movement camera feel remains open for experimentation on prototype branches in Phase 4.
+### Client Visuals, Camera & Action Combat (`mmo-client` & `mmo-sim` — ADR-018)
+- **Characters & NPCs:** Colored capsules matching the `0.4m` radius / `1.0m` cylinder collider with distinct silhouettes (player backpack, Training Dummy crossbeam, hostile NPC pauldrons) and collapsed death pose, driven by visual rigs with 30 Hz frame interpolation (`overstep_fraction`) and exponential rollback error decay.
+- **High-Angled Free-Cursor Camera:** High downward angle (`~49°` default pitch, scroll zoom, terrain clearance) with a free visible cursor; holding RMB temporarily locks & hides the cursor (`CursorGrabMode::Locked`) to orbit the camera smoothly.
+- **Movement & Facing:** Omni-directional `WASD` runs at `100%` `RUN_SPEED` (`0.65x` uniformly in `mmo-sim` while `CastState` is active; movement does not interrupt casts). In combat or while casting, the character faces the cursor (or camera direction while holding RMB); out of combat, the character faces the movement direction when running and stays still when idle.
+- **Aimed Skillshots & Telegraphs:** `mmo-sim::combat` provides pure frontal cleave cones, ground-clamped AoE circles, analytical swept-capsule + `avian3d` static world projectile collision (`step_projectile_segment`), and dodgeable enemy attack telegraph hit checks (`resolve_telegraph_hits`).
 
 ---
 

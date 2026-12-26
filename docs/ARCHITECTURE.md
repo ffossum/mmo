@@ -156,7 +156,7 @@ flowchart BT
 | :--- | :--- | :--- | :--- |
 | **Topology** | 1 `mmo-server` (`ZoneId(1)`) + N `mmo-client`s | 1 `mmo-server` with core gameplay vertical slice (Phase 4) + AOI & persistence (Phase 5) | Auth/Coordinator + N Zone Servers + dynamic Instance Servers |
 | **Networking** | `lightyear 0.31` Netcode/UDP (binary delta replication, CSP/rollback, interpolation, `LinkConditioner`) | + Dev-gated auth key + combat/NPC replication + Spatial AOI visibility | + Signed production `ConnectToken`s, single real-time broker (Valkey or NATS), out-of-band API (TBD) |
-| **Simulation** | Shared `mmo-sim` (minimal `avian3d` spatial queries, 30 Hz tick, idle sleep + `set_if_neq`, PoC heightfield) | + Chosen combat/movement loop, NPCs, cave/full-mesh `Collider::trimesh` geometry + 100+ bot benchmark | + Full zone geometry assets, instances, expanded combat/abilities |
+| **Simulation** | Shared `mmo-sim` (minimal `avian3d` spatial queries, 30 Hz tick, idle sleep + `set_if_neq`, PoC heightfield) | + High-angle free-cursor action combat (ADR-018), telegraphed NPCs, cave/full-mesh `Collider::trimesh` geometry + 100+ bot benchmark | + Full zone geometry assets, instances, expanded class kits/abilities |
 | **Persistence** | Ephemeral in-memory | In-memory keyed by `CharacterId` (Phase 4) → `mmo-storage` `InMemoryStore` + `PostgresStore` with `OwnershipEpoch` fencing (Phase 5) | `PostgresStore` + real-time broker (sessions, presence, zone registry, pub/sub) |
 
 ---

@@ -20,22 +20,32 @@
 ### Replicated Components & Prediction/Interpolation Modes
 Registered identically on server and client via `MmoProtocolPlugin`:
 
-| Component | Replication Mode (Local Player) | Replication Mode (Remote Players) | Purpose |
+| Component | Replication Mode (Local Player) | Replication Mode (Remote Units) | Purpose |
 | :--- | :--- | :--- | :--- |
 | `NetEntityId` | Confirmed (immutable) | Confirmed (immutable) | Stable network identity across logs, UI, and zone handoffs |
 | `PlayerAppearance` | Confirmed (immutable) | Confirmed (immutable) | Display name, geometric archetype, RGBA color |
+| `UnitFaction` | Confirmed | Confirmed | Faction alignment (`Player`, `HostileNpc`, `TrainingDummy`) |
+| `CombatVitals` | Confirmed | Confirmed | Authoritative HP, Mana, alive, and in-combat status |
+| `CastState` | Confirmed | Confirmed | Active clock-independent cast progress & live aim |
+| `EnemyTelegraph` | Confirmed | Confirmed | Active enemy wind-up telegraph (`Cone` / `Circle`) |
+| `CombatCooldowns` | Confirmed | Confirmed | Authoritative GCD & per-ability cooldown ticks |
+| `ProjectileState` | **`Interpolated`** | **`Interpolated`** (`lerp_projectile_state`) | Server-authoritative flying 3D skillshot projectiles |
 | `CharacterState` (`position`, `velocity`, `yaw`, `grounded`) | **`Predicted`** (tolerant rollback predicate + visual smoothing) | **`Interpolated`** (shortest-arc `lerp_character_state`) | Authoritative zone-local kinematic state stepped in `mmo-sim` |
 
 ### Client Inputs (`InputCommand`)
 - Sampled at 30 Hz `FixedUpdate` and streamed redundantly by `lightyear_inputs_native`:
-  - `move_forward: f32`, `move_right: f32`, `yaw: f32`, `jump: bool` (extensible if aimed action combat adds `aim_pitch` and combat action slots).
+  - `move_forward: f32`, `move_right: f32`, `yaw: f32`, `jump: bool`.
 - Server always sanitizes incoming inputs (`InputCommand::sanitized`) before stepping `mmo-sim`.
 
-### Channels & Control Messages
+### Channels & Control/Combat Messages
 - **`ControlChannel` (Reliable, Ordered, Bidirectional):**
   - `ClientHello { protocol_version, display_name }`
   - `ServerWelcome { protocol_version, session_id, zone_id, player_entity_id, tick_rate_hz, world_seed }`
   - Future reliable control messages (e.g., `ZoneHandoff` with signed `ConnectToken` + target zone address).
+- **`CombatChannel` (Reliable, Ordered, Bidirectional):**
+  - Client → Server: `UseAbilityRequest { ability, aim }`, `UpdateCastAimRequest { aim }`, `CancelCastRequest`.
+  - Server → Client: `ActionError { reason }` (requesting client only) and `CombatEvent { tick, kind }` (authoritative hits, cleaves, AoE bursts, projectile impacts, deaths, respawns).
+  - **Invariants:** Because `lightyear 0.31` attaches each `MessageReceiver<M>` lazily on first arrival and clears buffers in `Last`, receivers are always queried individually per message type and drained every `Update` frame into a server-side fixed-tick command queue.
 - **Replication & Input Channels:** Managed internally by `lightyear` / `bevy_replicon`.
 
 ---
