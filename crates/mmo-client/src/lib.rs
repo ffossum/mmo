@@ -1,6 +1,9 @@
 pub mod camera;
 pub mod characters;
+pub mod combat_ui;
+pub mod combat_vfx;
 pub mod hud;
 pub mod input;
 pub mod net;
+pub mod targeting;
 pub mod world;

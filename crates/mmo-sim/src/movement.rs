@@ -12,6 +12,8 @@ pub const SIM_DT: f32 = 1.0 / (SIM_TICK_RATE_HZ as f32);
 
 pub const RUN_SPEED: f32 = 7.0;
 pub const BACKPEDAL_MULTIPLIER: f32 = 0.65;
+/// Movement speed multiplier while actively casting a spell (matches backpedal speed).
+pub const CAST_MOVE_SPEED_MULTIPLIER: f32 = BACKPEDAL_MULTIPLIER;
 pub const AIR_CONTROL_ACCEL: f32 = 8.0;
 pub const JUMP_VELOCITY: f32 = 8.0;
 pub const GRAVITY: f32 = -24.0;
@@ -95,6 +97,23 @@ pub fn step_character(
     spatial_query: &SpatialQuery,
     filter: &SpatialQueryFilter,
 ) -> CharacterState {
+    step_character_with_casting(state, raw_input, dt, false, spatial_query, filter)
+}
+
+/// Pure fixed-timestep kinematic character controller supporting slowed movement while casting.
+///
+/// When `is_casting` is `true`, horizontal movement in all directions is scaled to
+/// `CAST_MOVE_SPEED_MULTIPLIER` (`0.65`, matching backpedal speed) without double-penalizing
+/// backward movement.
+#[must_use]
+pub fn step_character_with_casting(
+    state: CharacterState,
+    raw_input: InputCommand,
+    dt: f32,
+    is_casting: bool,
+    spatial_query: &SpatialQuery,
+    filter: &SpatialQueryFilter,
+) -> CharacterState {
     let input = raw_input.sanitized();
 
     // Idle physics sleep: grounded stationary characters with neutral input skip all spatial queries.
@@ -128,12 +147,17 @@ pub fn step_character(
     let forward = yaw_rot * Vec3::NEG_Z;
     let right = yaw_rot * Vec3::X;
 
-    let forward_scaled = if input.move_forward < 0.0 {
-        input.move_forward * BACKPEDAL_MULTIPLIER
+    let wish_horiz = if is_casting {
+        (forward * input.move_forward + right * input.move_right)
+            * (RUN_SPEED * CAST_MOVE_SPEED_MULTIPLIER)
     } else {
-        input.move_forward
+        let forward_scaled = if input.move_forward < 0.0 {
+            input.move_forward * BACKPEDAL_MULTIPLIER
+        } else {
+            input.move_forward
+        };
+        (forward * forward_scaled + right * input.move_right) * RUN_SPEED
     };
-    let wish_horiz = (forward * forward_scaled + right * input.move_right) * RUN_SPEED;
 
     // 3. Apply Classic WoW ground responsiveness vs airborne gravity.
     if grounded {

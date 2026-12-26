@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::net::{Ipv4Addr, SocketAddr};
 
 use bevy::prelude::*;
@@ -6,9 +7,11 @@ use lightyear::prelude::client::*;
 use lightyear::prelude::input::native::{ActionState, InputMarker};
 use lightyear::prelude::*;
 use mmo_protocol::{
-    CharacterState, ClientHello, ControlChannel, DEFAULT_SERVER_PORT, DEV_PRIVATE_KEY,
-    InputCommand, MmoProtocolPlugin, NETCODE_CLIENT_TIMEOUT_SECS, NETCODE_TOKEN_EXPIRE_SECS,
-    PROTOCOL_ID, PROTOCOL_VERSION, ServerWelcome, sim_tick_duration,
+    ActionError, ActionErrorKind, CancelCastRequest, CharacterState, ClientHello, CombatChannel,
+    CombatEvent, CombatVitals, ControlChannel, DEFAULT_SERVER_PORT, DEV_PRIVATE_KEY, InputCommand,
+    MmoProtocolPlugin, NETCODE_CLIENT_TIMEOUT_SECS, NETCODE_TOKEN_EXPIRE_SECS, PROTOCOL_ID,
+    PROTOCOL_VERSION, ServerWelcome, SetTargetRequest, ToggleAutoAttackRequest, UseAbilityRequest,
+    sim_tick_duration,
 };
 use mmo_sim::{DEFAULT_WORLD_SEED, MmoSimPlugin, PendingInput, SimSet};
 
@@ -49,6 +52,47 @@ pub struct LocalPlayerEntity(pub Option<Entity>);
 /// Stores the latest `ServerWelcome` received on `ControlChannel`.
 #[derive(Resource, Debug, Default, Clone)]
 pub struct ReceivedWelcome(pub Option<ServerWelcome>);
+
+/// System set for client combat input systems that enqueue requests into `ClientCombatOutbox`.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CombatInputSet;
+
+/// Headless-safe outbound queue for client combat requests flushed over `CombatChannel`.
+#[derive(Resource, Debug, Default)]
+pub struct ClientCombatOutbox {
+    pub target_requests: Vec<SetTargetRequest>,
+    pub ability_requests: Vec<UseAbilityRequest>,
+    pub auto_attack_requests: Vec<ToggleAutoAttackRequest>,
+    pub cancel_cast: bool,
+}
+
+impl ClientCombatOutbox {
+    pub fn clear(&mut self) {
+        self.target_requests.clear();
+        self.ability_requests.clear();
+        self.auto_attack_requests.clear();
+        self.cancel_cast = false;
+    }
+}
+
+/// Headless-safe inbound feed of authoritative `CombatEvent`s and `ActionError`s from the server.
+#[derive(Resource, Debug, Default)]
+pub struct ClientCombatFeed {
+    /// Events received during the current frame (consumed by VFX / UI log systems).
+    pub frame_events: Vec<CombatEvent>,
+    /// Bounded rolling history of recent combat events.
+    pub history: VecDeque<CombatEvent>,
+    /// Latest server action error and remaining display time (seconds).
+    pub last_error: Option<(ActionErrorKind, f32)>,
+}
+
+impl ClientCombatFeed {
+    pub fn clear(&mut self) {
+        self.frame_events.clear();
+        self.history.clear();
+        self.last_error = None;
+    }
+}
 
 /// Defers the initial connection handshake until the first few render frames complete.
 #[derive(Resource, Debug)]
@@ -91,6 +135,8 @@ impl Plugin for MmoClientNetPlugin {
         .init_resource::<LocalPlayerEntity>()
         .init_resource::<ReceivedWelcome>()
         .init_resource::<PendingInitialConnect>()
+        .init_resource::<ClientCombatOutbox>()
+        .init_resource::<ClientCombatFeed>()
         .add_systems(
             FixedPreUpdate,
             write_local_client_input.in_set(InputSystems::WriteClientInputs),
@@ -102,6 +148,8 @@ impl Plugin for MmoClientNetPlugin {
                 deferred_initial_connect,
                 handle_manual_reconnect,
                 receive_server_welcome,
+                receive_combat_messages,
+                flush_combat_requests.after(CombatInputSet),
             ),
         )
         .add_systems(PostUpdate, sync_interpolated_transforms)
@@ -201,9 +249,13 @@ fn on_client_disconnected(
     _trigger: On<Add<Disconnected>>,
     mut local_player: ResMut<LocalPlayerEntity>,
     mut welcome: ResMut<ReceivedWelcome>,
+    mut outbox: ResMut<ClientCombatOutbox>,
+    mut feed: ResMut<ClientCombatFeed>,
 ) {
     local_player.0 = None;
     welcome.0 = None;
+    outbox.clear();
+    feed.clear();
 }
 
 fn receive_server_welcome(
@@ -214,6 +266,68 @@ fn receive_server_welcome(
         for msg in receiver.receive() {
             welcome.0 = Some(msg);
         }
+    }
+}
+
+fn receive_combat_messages(
+    time: Res<Time>,
+    mut feed: ResMut<ClientCombatFeed>,
+    mut event_rxs: Query<&mut MessageReceiver<CombatEvent>, With<ClientConnectionEntity>>,
+    mut error_rxs: Query<&mut MessageReceiver<ActionError>, With<ClientConnectionEntity>>,
+) {
+    feed.frame_events.clear();
+
+    if let Some((_, ref mut ttl)) = feed.last_error {
+        *ttl -= time.delta_secs();
+        if *ttl <= 0.0 {
+            feed.last_error = None;
+        }
+    }
+
+    for mut event_rx in &mut event_rxs {
+        for ev in event_rx.receive() {
+            feed.frame_events.push(ev);
+            feed.history.push_back(ev);
+            while feed.history.len() > 32 {
+                feed.history.pop_front();
+            }
+        }
+    }
+    for mut error_rx in &mut error_rxs {
+        for err in error_rx.receive() {
+            feed.last_error = Some((err.reason, 2.2));
+        }
+    }
+}
+
+type ClientCombatSenders<'a> = (
+    &'a mut MessageSender<SetTargetRequest>,
+    &'a mut MessageSender<UseAbilityRequest>,
+    &'a mut MessageSender<ToggleAutoAttackRequest>,
+    &'a mut MessageSender<CancelCastRequest>,
+);
+
+fn flush_combat_requests(
+    mut outbox: ResMut<ClientCombatOutbox>,
+    mut senders: Query<ClientCombatSenders<'_>, (With<ClientConnectionEntity>, With<Connected>)>,
+) {
+    let Ok((mut target_tx, mut ability_tx, mut auto_tx, mut cancel_tx)) = senders.single_mut()
+    else {
+        return;
+    };
+
+    if outbox.cancel_cast {
+        cancel_tx.send::<CombatChannel>(CancelCastRequest);
+        outbox.cancel_cast = false;
+    }
+    for req in outbox.target_requests.drain(..) {
+        target_tx.send::<CombatChannel>(req);
+    }
+    for req in outbox.auto_attack_requests.drain(..) {
+        auto_tx.send::<CombatChannel>(req);
+    }
+    for req in outbox.ability_requests.drain(..) {
+        ability_tx.send::<CombatChannel>(req);
     }
 }
 
@@ -263,13 +377,24 @@ fn write_local_client_input(
     }
 }
 
+type PredictedInputItem<'a> = (
+    &'a ActionState<InputCommand>,
+    &'a mut PendingInput,
+    Option<&'a CombatVitals>,
+);
+
 /// Copies `ActionState<InputCommand>` (populated by `lightyear` both during live ticks and
 /// rollbacks) into `PendingInput` on `Predicted` entities before `SimSet::Step`.
-fn apply_predicted_inputs(
-    mut query: Query<(&ActionState<InputCommand>, &mut PendingInput), With<Predicted>>,
-) {
-    for (action_state, mut pending_input) in &mut query {
-        pending_input.0 = action_state.0;
+fn apply_predicted_inputs(mut query: Query<PredictedInputItem<'_>, With<Predicted>>) {
+    for (action_state, mut pending_input, vitals) in &mut query {
+        if vitals.is_some_and(|v| !v.alive) {
+            pending_input.0 = InputCommand {
+                yaw: action_state.0.yaw,
+                ..Default::default()
+            };
+        } else {
+            pending_input.0 = action_state.0;
+        }
     }
 }
 

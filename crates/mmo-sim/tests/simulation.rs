@@ -1,10 +1,11 @@
 use bevy::app::ScheduleRunnerPlugin;
 use bevy::prelude::*;
 use bevy::time::TimeUpdateStrategy;
-use mmo_protocol::{EntityId, InputCommand};
+use mmo_protocol::{AbilityId, ActiveCast, CastState, EntityId, InputCommand};
 use mmo_sim::{
-    CHARACTER_HALF_HEIGHT, CharacterState, DEFAULT_WORLD_SEED, MmoSimPlugin, NetEntityId,
-    PendingInput, SPAWN_RING_SLOTS, SimSet, SimTick, WorldTerrainConfig,
+    BACKPEDAL_MULTIPLIER, CAST_MOVE_SPEED_MULTIPLIER, CHARACTER_HALF_HEIGHT, CharacterState,
+    DEFAULT_WORLD_SEED, MmoSimPlugin, NetEntityId, PendingInput, RUN_SPEED, SPAWN_RING_SLOTS,
+    SimSet, SimTick, WorldTerrainConfig,
 };
 
 fn build_headless_sim_app(seed: u64) -> App {
@@ -372,6 +373,49 @@ fn all_spawn_ring_slots_are_free_of_obstacles_and_can_move() {
             "spawn slot {slot} at {spawn:?} appears obstructed (start={:?}, after={:?})",
             start.position,
             after.position
+        );
+        app.world_mut().despawn(entity);
+    }
+}
+
+#[test]
+fn casting_slows_movement_to_backpedal_speed_in_all_directions() {
+    let mut app = build_headless_sim_app(DEFAULT_WORLD_SEED);
+    let expected_speed = RUN_SPEED * CAST_MOVE_SPEED_MULTIPLIER;
+    assert_eq!(CAST_MOVE_SPEED_MULTIPLIER, BACKPEDAL_MULTIPLIER);
+
+    for (label, move_forward, move_right) in [
+        ("forward", 1.0, 0.0),
+        ("backward", -1.0, 0.0),
+        ("strafe", 0.0, 1.0),
+    ] {
+        let start = CharacterState::standing_at(0.0, 0.0, 0.0, 0.0);
+        let entity = spawn_test_character(&mut app, start);
+        app.world_mut()
+            .entity_mut(entity)
+            .insert(CastState(Some(ActiveCast {
+                ability: AbilityId::Fireball,
+                target_id: Some(EntityId(2)),
+                elapsed_ticks: 0,
+                total_ticks: 60,
+            })));
+
+        let move_inputs = vec![
+            InputCommand {
+                move_forward,
+                move_right,
+                yaw: 0.0,
+                jump: false,
+            };
+            10
+        ];
+        step_fixed_ticks(&mut app, entity, &move_inputs);
+
+        let after = *app.world().get::<CharacterState>(entity).unwrap();
+        let horiz_speed = Vec2::new(after.velocity.x, after.velocity.z).length();
+        assert!(
+            (horiz_speed - expected_speed).abs() < 0.05,
+            "casting {label} movement speed should be ~{expected_speed:.2} m/s, got {horiz_speed:.2}"
         );
         app.world_mut().despawn(entity);
     }

@@ -1,7 +1,8 @@
 use bevy::prelude::*;
 use lightyear::prelude::{Interpolated, Predicted, is_in_rollback};
 use mmo_protocol::{
-    CHARACTER_CYLINDER_LENGTH, CHARACTER_RADIUS, CharacterState, PlayerAppearance, lerp_angle,
+    CHARACTER_CYLINDER_LENGTH, CHARACTER_RADIUS, CharacterState, CombatVitals, PlayerAppearance,
+    lerp_angle,
 };
 use mmo_sim::SimSet;
 
@@ -78,6 +79,10 @@ fn spawn_missing_character_visuals(
             .map(|ap| ap.color_rgba)
             .unwrap_or([0.25, 0.65, 0.95, 1.0]);
 
+        let archetype = appearance
+            .map(|ap| ap.archetype.as_str())
+            .unwrap_or("player_capsule");
+
         let body_mesh = meshes.add(Capsule3d::new(CHARACTER_RADIUS, CHARACTER_CYLINDER_LENGTH));
         let body_mat = materials.add(StandardMaterial {
             base_color: Color::srgba(r, g, b, a),
@@ -88,17 +93,36 @@ fn spawn_missing_character_visuals(
 
         // Dark facing visor on the front (-Z) so character heading is immediately obvious.
         let visor_mesh = meshes.add(Cuboid::new(0.42, 0.16, 0.22));
+        let visor_color = if archetype == "hostile_npc" {
+            Color::srgb(0.95, 0.25, 0.12)
+        } else {
+            Color::srgb(0.10, 0.12, 0.16)
+        };
         let visor_mat = materials.add(StandardMaterial {
-            base_color: Color::srgb(0.10, 0.12, 0.16),
+            base_color: visor_color,
             perceptual_roughness: 0.25,
             metallic: 0.2,
             ..default()
         });
 
-        // Small backpack/cape accent on the back (+Z) for quick front-vs-back legibility.
-        let pack_mesh = meshes.add(Cuboid::new(0.46, 0.50, 0.18));
-        let pack_mat = materials.add(StandardMaterial {
-            base_color: Color::srgb(r * 0.55, g * 0.55, b * 0.55),
+        // Distinct silhouette accents: crossbeam arms for Training Dummy, pauldrons for Hostile NPCs,
+        // backpack for Players.
+        let accent_mesh = match archetype {
+            "training_dummy" => meshes.add(Cuboid::new(1.5, 0.18, 0.18)),
+            "hostile_npc" => meshes.add(Cuboid::new(1.05, 0.28, 0.34)),
+            _ => meshes.add(Cuboid::new(0.46, 0.50, 0.18)),
+        };
+        let accent_transform = match archetype {
+            "training_dummy" => Transform::from_xyz(0.0, 0.26, 0.0),
+            "hostile_npc" => Transform::from_xyz(0.0, 0.32, 0.02),
+            _ => Transform::from_xyz(0.0, 0.08, 0.36),
+        };
+        let accent_mat = materials.add(StandardMaterial {
+            base_color: if archetype == "training_dummy" {
+                Color::srgb(0.48, 0.32, 0.18)
+            } else {
+                Color::srgb(r * 0.55, g * 0.55, b * 0.55)
+            },
             perceptual_roughness: 0.7,
             ..default()
         });
@@ -132,9 +156,9 @@ fn spawn_missing_character_visuals(
                     Transform::from_xyz(0.0, 0.42, -0.34),
                 ));
                 parent.spawn((
-                    Mesh3d(pack_mesh),
-                    MeshMaterial3d(pack_mat),
-                    Transform::from_xyz(0.0, 0.08, 0.36),
+                    Mesh3d(accent_mesh),
+                    MeshMaterial3d(accent_mat),
+                    accent_transform,
                 ));
             })
             .id();
@@ -214,7 +238,7 @@ fn capture_predicted_visual_step(
 fn update_character_visuals(
     time: Res<Time>,
     fixed_time: Res<Time<Fixed>>,
-    sim_states: Query<&CharacterState>,
+    sim_states: Query<(&CharacterState, Option<&CombatVitals>)>,
     mut visuals: Query<(&mut CharacterVisual, &mut Transform)>,
 ) {
     let dt = time.delta_secs();
@@ -222,11 +246,12 @@ fn update_character_visuals(
     let decay = (-VISUAL_CORRECTION_DECAY_RATE * dt).exp();
 
     for (mut visual, mut transform) in &mut visuals {
-        let Ok(state) = sim_states.get(visual.sim_entity) else {
+        let Ok((state, vitals)) = sim_states.get(visual.sim_entity) else {
             continue;
         };
+        let is_dead = vitals.is_some_and(|v| !v.alive);
 
-        if visual.is_local {
+        let (mut pos, yaw) = if visual.is_local {
             visual.visual_offset *= decay;
             if visual.visual_offset.length_squared() < 1e-6 {
                 visual.visual_offset = Vec3::ZERO;
@@ -234,16 +259,23 @@ fn update_character_visuals(
             let interp_pos = visual.prev_pos.lerp(visual.curr_pos, alpha);
             let rendered_pos = interp_pos + visual.visual_offset;
             let interp_yaw = lerp_angle(visual.prev_yaw, visual.curr_yaw, alpha);
-
-            transform.translation = rendered_pos;
-            transform.rotation = Quat::from_rotation_y(interp_yaw);
             visual.last_rendered_pos = rendered_pos;
+            (rendered_pos, interp_yaw)
         } else {
             // Remote entities are already smoothly interpolated by `lightyear`'s InterpolationPlugin.
-            transform.translation = state.position;
-            transform.rotation = Quat::from_rotation_y(state.yaw);
             visual.last_rendered_pos = state.position;
+            (state.position, state.yaw)
+        };
+
+        let mut rot = Quat::from_rotation_y(yaw);
+        if is_dead {
+            // Lay collapsed on the ground when defeated.
+            pos.y -= 0.52;
+            rot *= Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
         }
+
+        transform.translation = pos;
+        transform.rotation = rot;
     }
 }
 

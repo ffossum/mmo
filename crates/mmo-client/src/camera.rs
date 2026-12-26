@@ -5,10 +5,18 @@ use mmo_sim::WorldTerrainConfig;
 use crate::characters::CharacterVisual;
 
 const MOUSE_SENSITIVITY: f32 = 0.0055;
-const KEYBOARD_TURN_SPEED: f32 = 2.6;
 const ZOOM_SPEED: f32 = 1.4;
 const MIN_PITCH: f32 = -0.25;
 const MAX_PITCH: f32 = 1.35;
+/// Drag distance (in pixels) before holding RMB engages camera-aligned mouse-look.
+const RMB_LOOK_DRAG_THRESHOLD_PX: f32 = 3.0;
+/// Hold duration (in seconds) before holding RMB stationary engages camera-aligned mouse-look,
+/// keeping quick RMB clicks free for right-click-to-target/auto-attack without snapping facing.
+const RMB_LOOK_HOLD_DELAY_SECS: f32 = 0.14;
+
+/// System set for camera input updates that `PlayerInputPlugin` reads on the same frame.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CameraControlSet;
 
 /// Classic WoW–style third-person orbit camera component.
 #[derive(Component, Debug)]
@@ -21,8 +29,12 @@ pub struct OrbitCamera {
     pub distance: f32,
     pub min_distance: f32,
     pub max_distance: f32,
-    /// Local character facing yaw in radians (updated by RMB drag or A/D turning).
+    /// Persisted character facing yaw in radians (used when stationary with no target).
     pub character_yaw: f32,
+    /// True while RMB mouse-look override is engaged (dragged or held past click threshold).
+    pub rmb_look_active: bool,
+    rmb_held_secs: f32,
+    rmb_drag_px: f32,
 }
 
 impl Default for OrbitCamera {
@@ -34,18 +46,24 @@ impl Default for OrbitCamera {
             min_distance: 3.5,
             max_distance: 24.0,
             character_yaw: 0.0,
+            rmb_look_active: false,
+            rmb_held_secs: 0.0,
+            rmb_drag_px: 0.0,
         }
     }
 }
 
-/// Manages the Classic WoW third-person orbit camera (RMB turn, LMB orbit, scroll zoom).
+/// Manages the free third-person orbit camera (LMB/RMB drag orbit, scroll zoom, terrain clearance).
 pub struct OrbitCameraPlugin;
 
 impl Plugin for OrbitCameraPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(Startup, spawn_orbit_camera).add_systems(
             Update,
-            (update_orbit_controls, position_orbit_camera).chain(),
+            (
+                update_orbit_controls.in_set(CameraControlSet),
+                position_orbit_camera.after(CameraControlSet),
+            ),
         );
     }
 }
@@ -83,28 +101,30 @@ fn update_orbit_controls(
         cam.camera_yaw =
             (cam.camera_yaw - mouse_delta.x * MOUSE_SENSITIVITY).rem_euclid(std::f32::consts::TAU);
         cam.pitch = (cam.pitch + mouse_delta.y * MOUSE_SENSITIVITY).clamp(MIN_PITCH, MAX_PITCH);
-
-        if rmb {
-            cam.character_yaw = cam.camera_yaw;
-        }
     }
 
-    // Classic WoW keyboard turning with A/D when RMB is not held.
-    if !rmb {
-        let mut turn = 0.0;
-        if keys.pressed(KeyCode::KeyA) {
-            turn += 1.0;
+    if rmb {
+        cam.rmb_held_secs += time.delta_secs();
+        cam.rmb_drag_px += mouse_delta.length();
+        let any_move_key = keys.pressed(KeyCode::KeyW)
+            || keys.pressed(KeyCode::KeyS)
+            || keys.pressed(KeyCode::KeyA)
+            || keys.pressed(KeyCode::KeyD)
+            || keys.pressed(KeyCode::ArrowUp)
+            || keys.pressed(KeyCode::ArrowDown)
+            || keys.pressed(KeyCode::ArrowLeft)
+            || keys.pressed(KeyCode::ArrowRight)
+            || lmb;
+        if cam.rmb_drag_px >= RMB_LOOK_DRAG_THRESHOLD_PX
+            || cam.rmb_held_secs >= RMB_LOOK_HOLD_DELAY_SECS
+            || any_move_key
+        {
+            cam.rmb_look_active = true;
         }
-        if keys.pressed(KeyCode::KeyD) {
-            turn -= 1.0;
-        }
-        if turn != 0.0 {
-            let delta = turn * KEYBOARD_TURN_SPEED * time.delta_secs();
-            cam.character_yaw = (cam.character_yaw + delta).rem_euclid(std::f32::consts::TAU);
-            if !lmb {
-                cam.camera_yaw = (cam.camera_yaw + delta).rem_euclid(std::f32::consts::TAU);
-            }
-        }
+    } else {
+        cam.rmb_look_active = false;
+        cam.rmb_held_secs = 0.0;
+        cam.rmb_drag_px = 0.0;
     }
 
     // Scroll-wheel zoom.

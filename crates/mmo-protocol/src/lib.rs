@@ -1,9 +1,19 @@
+pub mod combat;
 pub mod components;
 pub mod ids;
 pub mod messages;
 
 use bevy::prelude::*;
 use lightyear::prelude::*;
+
+pub use combat::{
+    ABILITY_COUNT, AUTO_ATTACK_DAMAGE, AUTO_ATTACK_INTERVAL_TICKS, AUTO_ATTACK_RANGE, AbilityId,
+    AbilitySpec, ActionError, ActionErrorKind, ActiveCast, CAST_INTERRUPT_SPEED_THRESHOLD,
+    COMBAT_DROP_TICKS, CancelCastRequest, CastState, CombatChannel, CombatCooldowns, CombatEvent,
+    CombatEventKind, CombatVitals, CurrentTarget, FACING_HALF_ANGLE_RAD, Faction, GCD_TICKS,
+    NPC_RESPAWN_TICKS, PLAYER_RESPAWN_TICKS, SetTargetRequest, TAB_TARGET_MAX_RANGE,
+    ToggleAutoAttackRequest, UnitFaction, UseAbilityRequest,
+};
 
 pub use components::{
     CHARACTER_CYLINDER_LENGTH, CHARACTER_HALF_HEIGHT, CHARACTER_RADIUS, CharacterState,
@@ -31,9 +41,29 @@ impl Plugin for MmoProtocolPlugin {
         })
         .add_direction(NetworkDirection::Bidirectional);
 
+        // Reliable ordered combat channel for targeting, abilities, errors, and combat events.
+        app.add_channel::<CombatChannel>(ChannelSettings {
+            mode: ChannelMode::OrderedReliable(ReliableSettings::default()),
+            ..default()
+        })
+        .add_direction(NetworkDirection::Bidirectional);
+
         app.register_message::<ClientHello>()
             .add_direction(NetworkDirection::ClientToServer);
         app.register_message::<ServerWelcome>()
+            .add_direction(NetworkDirection::ServerToClient);
+
+        app.register_message::<SetTargetRequest>()
+            .add_direction(NetworkDirection::ClientToServer);
+        app.register_message::<UseAbilityRequest>()
+            .add_direction(NetworkDirection::ClientToServer);
+        app.register_message::<ToggleAutoAttackRequest>()
+            .add_direction(NetworkDirection::ClientToServer);
+        app.register_message::<CancelCastRequest>()
+            .add_direction(NetworkDirection::ClientToServer);
+        app.register_message::<ActionError>()
+            .add_direction(NetworkDirection::ServerToClient);
+        app.register_message::<CombatEvent>()
             .add_direction(NetworkDirection::ServerToClient);
 
         // Native client-to-server fixed-tick input streaming + rollback history.
@@ -42,6 +72,11 @@ impl Plugin for MmoProtocolPlugin {
         // Replicated components.
         app.component::<NetEntityId>().replicate();
         app.component::<PlayerAppearance>().replicate();
+        app.component::<UnitFaction>().replicate();
+        app.component::<CombatVitals>().replicate();
+        app.component::<CurrentTarget>().replicate();
+        app.component::<CastState>().replicate();
+        app.component::<CombatCooldowns>().replicate();
         app.component::<CharacterState>()
             .replicate()
             .predict()

@@ -1,6 +1,6 @@
 use bevy::prelude::*;
 use lightyear::prelude::{Connected, Disconnected, Interpolated, PingManager};
-use mmo_protocol::{CharacterState, PlayerAppearance};
+use mmo_protocol::{CharacterState, Faction, PlayerAppearance, UnitFaction};
 
 use crate::net::{ClientConnectionEntity, LocalPlayerEntity, ReceivedWelcome};
 
@@ -97,7 +97,7 @@ fn update_debug_hud_text(
     local_player: Res<LocalPlayerEntity>,
     connection: Query<ConnectionHudItem<'_>, With<ClientConnectionEntity>>,
     local_states: Query<&CharacterState>,
-    remotes: Query<Option<&PlayerAppearance>, With<Interpolated>>,
+    remotes: Query<(Option<&PlayerAppearance>, Option<&UnitFaction>), With<Interpolated>>,
     mut texts: Query<&mut Text, With<DebugHudText>>,
 ) {
     if !hud_state.visible {
@@ -153,23 +153,31 @@ fn update_debug_hud_text(
         "Pos: waiting for player spawn...".to_string()
     };
 
-    let remote_names: Vec<&str> = remotes
-        .iter()
-        .map(|ap| ap.map_or("Remote", |a| a.display_name.as_str()))
-        .collect();
-    let remotes_line = if remote_names.is_empty() {
-        "Remote Players: 0".to_string()
+    let mut remote_players: Vec<&str> = Vec::new();
+    let mut npc_count = 0usize;
+    for (ap, faction) in &remotes {
+        if matches!(
+            faction.map(|f| f.0),
+            Some(Faction::HostileNpc | Faction::TrainingDummy)
+        ) {
+            npc_count += 1;
+        } else {
+            remote_players.push(ap.map_or("Remote", |a| a.display_name.as_str()));
+        }
+    }
+    let remotes_line = if remote_players.is_empty() {
+        format!("Remote Players: 0 | Zone NPCs: {npc_count}")
     } else {
         format!(
-            "Remote Players: {} ({})",
-            remote_names.len(),
-            remote_names.join(", ")
+            "Remote Players: {} ({}) | Zone NPCs: {npc_count}",
+            remote_players.len(),
+            remote_players.join(", ")
         )
     };
 
     let ghost_flag = if hud_state.show_ghost { "ON" } else { "OFF" };
 
     text.0 = format!(
-        "{status_line}\n{pos_line}\n{remotes_line}\nGhost (F4): {ghost_flag} | Toggle HUD: F3\nControls: WASD/QE Move | Space Jump | RMB Drag Turn | LMB Drag Orbit | Scroll Zoom"
+        "{status_line}\n{pos_line}\n{remotes_line}\nGhost (F4): {ghost_flag} | Toggle HUD: F3\nMove: WASD (Auto-Turn; Slow + Face Target While Casting) + Space | Camera: LMB Orbit, RMB Look, Scroll Zoom\nCombat: Tab / Click Target | 1-5 Abilities | T Auto-Attack | Esc Cancel/Untarget"
     );
 }

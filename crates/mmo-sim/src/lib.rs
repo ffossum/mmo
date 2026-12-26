@@ -1,16 +1,25 @@
+pub mod combat;
 pub mod movement;
 pub mod terrain;
 
 use avian3d::collider_tree::ColliderTreeSystems;
 use avian3d::prelude::*;
 use bevy::prelude::*;
-use mmo_protocol::{Tick, sim_tick_duration};
+use mmo_protocol::{CastState, Tick, sim_tick_duration};
+
+pub use avian3d::prelude::SpatialQuery;
+pub use combat::{
+    CasterSnapshot, TabTargetCandidate, TargetSnapshot, forward_from_yaw, has_line_of_sight,
+    horizontal_distance, is_facing_target, resolve_ability_target, select_next_tab_target,
+    validate_ability_start, validate_cast_completion, yaw_toward,
+};
 
 pub use movement::{
-    BACKPEDAL_MULTIPLIER, CHARACTER_CYLINDER_LENGTH, CHARACTER_HALF_HEIGHT, CHARACTER_RADIUS,
-    CharacterState, GRAVITY, GameLayer, JUMP_VELOCITY, MAX_SLOPE_ANGLE_RAD, NetEntityId,
-    PendingInput, RUN_SPEED, SIM_DT, SIM_TICK_RATE_HZ, STEP_HEIGHT, character_collider,
-    step_character, world_static_filter,
+    BACKPEDAL_MULTIPLIER, CAST_MOVE_SPEED_MULTIPLIER, CHARACTER_CYLINDER_LENGTH,
+    CHARACTER_HALF_HEIGHT, CHARACTER_RADIUS, CharacterState, GRAVITY, GameLayer, JUMP_VELOCITY,
+    MAX_SLOPE_ANGLE_RAD, NetEntityId, PendingInput, RUN_SPEED, SIM_DT, SIM_TICK_RATE_HZ,
+    STEP_HEIGHT, character_collider, step_character, step_character_with_casting,
+    world_static_filter,
 };
 pub use terrain::{
     DEFAULT_WORLD_SEED, SPAWN_RING_RADIUS, SPAWN_RING_SLOTS, StaticObstacle, WorldObstacle,
@@ -88,13 +97,25 @@ impl Plugin for MmoSimPlugin {
     }
 }
 
-fn step_characters_system(
-    spatial_query: SpatialQuery,
-    mut query: Query<(&mut CharacterState, &PendingInput, &mut Transform)>,
-) {
+type StepCharacterItem<'a> = (
+    &'a mut CharacterState,
+    &'a PendingInput,
+    &'a mut Transform,
+    Option<&'a CastState>,
+);
+
+fn step_characters_system(spatial_query: SpatialQuery, mut query: Query<StepCharacterItem<'_>>) {
     let filter = world_static_filter();
-    for (mut state, pending_input, mut transform) in &mut query {
-        let next = step_character(*state, pending_input.0, SIM_DT, &spatial_query, &filter);
+    for (mut state, pending_input, mut transform, cast_state) in &mut query {
+        let is_casting = cast_state.is_some_and(|c| c.0.is_some());
+        let next = step_character_with_casting(
+            *state,
+            pending_input.0,
+            SIM_DT,
+            is_casting,
+            &spatial_query,
+            &filter,
+        );
         // Only trigger Bevy change detection (and therefore lightyear/replicon network updates)
         // when the character state actually changed.
         if state.set_if_neq(next) {

@@ -4,9 +4,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bevy::prelude::*;
 use mmo_client::camera::OrbitCameraPlugin;
 use mmo_client::characters::CharacterVisualsPlugin;
+use mmo_client::combat_ui::CombatUiPlugin;
+use mmo_client::combat_vfx::CombatVfxPlugin;
 use mmo_client::hud::DebugHudPlugin;
 use mmo_client::input::PlayerInputPlugin;
 use mmo_client::net::{ClientNetConfig, MmoClientNetPlugin};
+use mmo_client::targeting::TargetingAndCombatInputPlugin;
 use mmo_client::world::WorldRenderPlugin;
 use mmo_protocol::PROTOCOL_VERSION;
 
@@ -99,6 +102,9 @@ fn main() {
             CharacterVisualsPlugin,
             OrbitCameraPlugin,
             PlayerInputPlugin,
+            TargetingAndCombatInputPlugin,
+            CombatVfxPlugin,
+            CombatUiPlugin,
             DebugHudPlugin,
         ))
         .run();

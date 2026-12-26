@@ -1,3 +1,6 @@
+pub mod combat;
+pub mod npcs;
+
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
@@ -7,12 +10,18 @@ use lightyear::prelude::input::native::ActionState;
 use lightyear::prelude::server::*;
 use lightyear::prelude::*;
 use mmo_protocol::{
-    CharacterState, ClientHello, ControlChannel, DEFAULT_SERVER_PORT, DEFAULT_TICK_RATE_HZ,
-    DEV_PRIVATE_KEY, EntityId, InputCommand, MmoProtocolPlugin, NETCODE_CLIENT_TIMEOUT_SECS,
-    NetEntityId, PROTOCOL_ID, PROTOCOL_VERSION, PlayerAppearance, ServerWelcome, SessionId, ZoneId,
+    CastState, CharacterState, ClientHello, CombatCooldowns, CombatVitals, ControlChannel,
+    CurrentTarget, DEFAULT_SERVER_PORT, DEFAULT_TICK_RATE_HZ, DEV_PRIVATE_KEY, EntityId, Faction,
+    InputCommand, MmoProtocolPlugin, NETCODE_CLIENT_TIMEOUT_SECS, NetEntityId, PROTOCOL_ID,
+    PROTOCOL_VERSION, PlayerAppearance, ServerWelcome, SessionId, UnitFaction, ZoneId,
     sim_tick_duration,
 };
 use mmo_sim::{DEFAULT_WORLD_SEED, MmoSimPlugin, PendingInput, SimSet, WorldTerrainConfig};
+
+use crate::combat::{
+    IncomingCombatCommands, ServerCombatState, drain_client_combat_messages, process_combat_tick,
+};
+use crate::npcs::{drive_npc_ai_movement, spawn_zone_npcs};
 
 /// Wake-up interval for the headless server's main Bevy schedule (UDP I/O, pings, and messages).
 ///
@@ -51,7 +60,7 @@ pub struct ZoneServerEndpoint;
 
 /// Server-side counter allocating sequential `EntityId`s and `SessionId`s.
 #[derive(Resource, Debug)]
-struct ServerIdAllocator {
+pub(crate) struct ServerIdAllocator {
     next_entity_id: u64,
     next_session_id: u64,
 }
@@ -66,13 +75,13 @@ impl Default for ServerIdAllocator {
 }
 
 impl ServerIdAllocator {
-    fn alloc_entity_id(&mut self) -> EntityId {
+    pub(crate) fn alloc_entity_id(&mut self) -> EntityId {
         let id = EntityId::new(self.next_entity_id);
         self.next_entity_id += 1;
         id
     }
 
-    fn alloc_session_id(&mut self) -> SessionId {
+    pub(crate) fn alloc_session_id(&mut self) -> SessionId {
         let id = SessionId::new(self.next_session_id);
         self.next_session_id += 1;
         id
@@ -100,9 +109,21 @@ impl Plugin for MmoServerPlugin {
         .insert_resource(self.config.clone())
         .init_resource::<ServerBoundAddr>()
         .init_resource::<ServerIdAllocator>()
-        .add_systems(Startup, spawn_server_endpoint)
-        .add_systems(Update, (record_bound_addr, handle_client_hellos))
-        .add_systems(FixedUpdate, apply_network_inputs.in_set(SimSet::Input))
+        .init_resource::<IncomingCombatCommands>()
+        .add_systems(Startup, (spawn_server_endpoint, spawn_zone_npcs))
+        .add_systems(
+            Update,
+            (
+                record_bound_addr,
+                handle_client_hellos,
+                drain_client_combat_messages,
+            ),
+        )
+        .add_systems(
+            FixedUpdate,
+            (apply_network_inputs, drive_npc_ai_movement).in_set(SimSet::Input),
+        )
+        .add_systems(FixedUpdate, process_combat_tick.in_set(SimSet::PostStep))
         .add_observer(on_client_link_added)
         .add_observer(on_client_connected);
     }
@@ -193,19 +214,31 @@ fn on_client_connected(
 
     let player_entity = commands
         .spawn((
-            NetEntityId(entity_id),
-            appearance,
-            initial_state,
-            PendingInput::default(),
-            ActionState::<InputCommand>::default(),
-            Transform::from_translation(initial_state.position),
-            Replicate::to_clients(NetworkTarget::All),
-            PredictionTarget::to_clients(NetworkTarget::Single(peer_id)),
-            InterpolationTarget::to_clients(NetworkTarget::AllExceptSingle(peer_id)),
-            ControlledBy {
-                owner: link_entity,
-                lifetime: Lifetime::SessionBased,
-            },
+            (
+                NetEntityId(entity_id),
+                appearance,
+                initial_state,
+                PendingInput::default(),
+                ActionState::<InputCommand>::default(),
+                Transform::from_translation(initial_state.position),
+            ),
+            (
+                UnitFaction(Faction::Player),
+                CombatVitals::player_default(),
+                CurrentTarget::default(),
+                CastState::default(),
+                CombatCooldowns::default(),
+                ServerCombatState::new(initial_state.position, initial_state.yaw),
+            ),
+            (
+                Replicate::to_clients(NetworkTarget::All),
+                PredictionTarget::to_clients(NetworkTarget::Single(peer_id)),
+                InterpolationTarget::to_clients(NetworkTarget::AllExceptSingle(peer_id)),
+                ControlledBy {
+                    owner: link_entity,
+                    lifetime: Lifetime::SessionBased,
+                },
+            ),
         ))
         .id();
 
@@ -254,9 +287,23 @@ fn handle_client_hellos(
 
 /// Copies the latest `lightyear` client `ActionState<InputCommand>` into `mmo-sim`'s `PendingInput`
 /// inside `SimSet::Input` right before `SimSet::Step` runs `step_character`.
-fn apply_network_inputs(mut query: Query<(&ActionState<InputCommand>, &mut PendingInput)>) {
-    for (action_state, mut pending_input) in &mut query {
-        pending_input.0 = action_state.0;
+/// Dead players have movement input neutralized so corpses stay stationary until respawn.
+fn apply_network_inputs(
+    mut query: Query<(
+        &ActionState<InputCommand>,
+        &mut PendingInput,
+        Option<&CombatVitals>,
+    )>,
+) {
+    for (action_state, mut pending_input, vitals) in &mut query {
+        if vitals.is_some_and(|v| !v.alive) {
+            pending_input.0 = InputCommand {
+                yaw: action_state.0.yaw,
+                ..Default::default()
+            };
+        } else {
+            pending_input.0 = action_state.0;
+        }
     }
 }
 
