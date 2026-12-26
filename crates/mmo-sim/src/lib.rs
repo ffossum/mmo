@@ -7,11 +7,13 @@ use avian3d::prelude::*;
 use bevy::prelude::*;
 use mmo_protocol::{CastState, Tick, sim_tick_duration};
 
-pub use avian3d::prelude::SpatialQuery;
+pub use avian3d::prelude::{SpatialQuery, SpatialQueryFilter};
 pub use combat::{
-    CasterSnapshot, TabTargetCandidate, TargetSnapshot, forward_from_yaw, has_line_of_sight,
-    horizontal_distance, is_facing_target, resolve_ability_target, select_next_tab_target,
-    validate_ability_start, validate_cast_completion, yaw_toward,
+    CrosshairHit, PROJECTILE_MUZZLE_FORWARD, PROJECTILE_MUZZLE_OFFSET_Y, ProjectileStepOutcome,
+    UnitHitbox, clamp_ground_aim_point, forward_from_yaw, horizontal_distance, is_facing_target,
+    raycast_crosshair_aim, resolve_ground_aoe_hits, resolve_melee_cleave_hits,
+    resolve_telegraph_hits, step_projectile_segment, validate_ability_start,
+    validate_cast_completion, yaw_toward,
 };
 
 pub use movement::{

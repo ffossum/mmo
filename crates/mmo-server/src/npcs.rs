@@ -1,8 +1,8 @@
 use bevy::prelude::*;
 use lightyear::prelude::*;
 use mmo_protocol::{
-    CastState, CharacterState, CombatVitals, CurrentTarget, EntityId, Faction, InputCommand,
-    NetEntityId, PlayerAppearance, UnitFaction,
+    CastState, CharacterState, CombatVitals, EnemyTelegraph, EntityId, Faction, InputCommand,
+    NetEntityId, PlayerAppearance, TelegraphShape, UnitFaction,
 };
 use mmo_sim::{PendingInput, WorldTerrainConfig, horizontal_distance, yaw_toward};
 
@@ -27,6 +27,8 @@ pub struct NpcBrain {
     pub attack_damage: u32,
     pub attack_range: f32,
     pub attack_interval_ticks: u16,
+    pub windup_ticks: u16,
+    pub telegraph_shape: TelegraphShape,
     pub swing_cooldown_ticks: u16,
     pub move_speed_scale: f32,
     pub state: NpcAiState,
@@ -55,10 +57,16 @@ struct NpcSpawnSpec {
     aggro_radius: f32,
     leash_radius: f32,
     attack_damage: u32,
+    attack_range: f32,
+    attack_interval_ticks: u16,
+    windup_ticks: u16,
+    telegraph_shape: TelegraphShape,
 }
 
+const CONE_HALF_ANGLE: f32 = 50.0_f32.to_radians();
+
 const ZONE_NPCS: &[NpcSpawnSpec] = &[
-    // Stationary training dummy right near the north plaza & pillar (great for testing LoS, GCD, casts).
+    // Stationary training dummy right near the north plaza & pillar.
     NpcSpawnSpec {
         name: "Training Dummy",
         archetype: "training_dummy",
@@ -71,6 +79,10 @@ const ZONE_NPCS: &[NpcSpawnSpec] = &[
         aggro_radius: 0.0,
         leash_radius: 0.0,
         attack_damage: 0,
+        attack_range: 0.0,
+        attack_interval_ticks: 60,
+        windup_ticks: 0,
+        telegraph_shape: TelegraphShape::Circle { radius: 0.0 },
     },
     NpcSpawnSpec {
         name: "Kobold Scout",
@@ -83,7 +95,14 @@ const ZONE_NPCS: &[NpcSpawnSpec] = &[
         max_hp: 90,
         aggro_radius: 9.0,
         leash_radius: 26.0,
-        attack_damage: 10,
+        attack_damage: 12,
+        attack_range: 3.3,
+        attack_interval_ticks: 66,
+        windup_ticks: 18, // 0.60 s frontal cone telegraph
+        telegraph_shape: TelegraphShape::Cone {
+            range: 3.8,
+            half_angle_rad: CONE_HALF_ANGLE,
+        },
     },
     NpcSpawnSpec {
         name: "Defias Bruiser",
@@ -96,7 +115,11 @@ const ZONE_NPCS: &[NpcSpawnSpec] = &[
         max_hp: 120,
         aggro_radius: 9.0,
         leash_radius: 26.0,
-        attack_damage: 14,
+        attack_damage: 20,
+        attack_range: 3.0,
+        attack_interval_ticks: 84,
+        windup_ticks: 24, // 0.80 s heavy ground slam circle
+        telegraph_shape: TelegraphShape::Circle { radius: 3.4 },
     },
     NpcSpawnSpec {
         name: "Timber Wolf",
@@ -109,7 +132,14 @@ const ZONE_NPCS: &[NpcSpawnSpec] = &[
         max_hp: 85,
         aggro_radius: 10.0,
         leash_radius: 26.0,
-        attack_damage: 11,
+        attack_damage: 14,
+        attack_range: 3.4,
+        attack_interval_ticks: 62,
+        windup_ticks: 18, // 0.60 s frontal bite cone
+        telegraph_shape: TelegraphShape::Cone {
+            range: 3.9,
+            half_angle_rad: CONE_HALF_ANGLE,
+        },
     },
     NpcSpawnSpec {
         name: "Hill Marauder",
@@ -122,7 +152,11 @@ const ZONE_NPCS: &[NpcSpawnSpec] = &[
         max_hp: 110,
         aggro_radius: 9.0,
         leash_radius: 26.0,
-        attack_damage: 13,
+        attack_damage: 18,
+        attack_range: 3.0,
+        attack_interval_ticks: 80,
+        windup_ticks: 24, // 0.80 s ground slam circle
+        telegraph_shape: TelegraphShape::Circle { radius: 3.3 },
     },
 ];
 
@@ -137,47 +171,56 @@ pub(crate) fn spawn_zone_npcs(
         let initial_state = CharacterState::standing_at(spec.x, ground_y, spec.z, spec.yaw);
 
         commands.spawn((
-            NetEntityId(entity_id),
-            PlayerAppearance {
-                display_name: spec.name.to_string(),
-                archetype: spec.archetype.to_string(),
-                color_rgba: spec.color_rgba,
-            },
-            UnitFaction(spec.faction),
-            CombatVitals::npc_default(spec.max_hp),
-            CurrentTarget::default(),
-            CastState::default(),
-            initial_state,
-            PendingInput::default(),
-            Transform::from_translation(initial_state.position)
-                .with_rotation(Quat::from_rotation_y(initial_state.yaw)),
-            ServerCombatState::new(initial_state.position, initial_state.yaw),
-            NpcBrain {
-                home_position: initial_state.position,
-                home_yaw: initial_state.yaw,
-                aggro_radius: spec.aggro_radius,
-                leash_radius: spec.leash_radius,
-                attack_damage: spec.attack_damage,
-                attack_range: 3.2,
-                attack_interval_ticks: 60,
-                swing_cooldown_ticks: 0,
-                move_speed_scale: 0.78,
-                state: NpcAiState::Idle,
-            },
-            Replicate::to_clients(NetworkTarget::All),
-            InterpolationTarget::to_clients(NetworkTarget::All),
+            (
+                NetEntityId(entity_id),
+                PlayerAppearance {
+                    display_name: spec.name.to_string(),
+                    archetype: spec.archetype.to_string(),
+                    color_rgba: spec.color_rgba,
+                },
+                UnitFaction(spec.faction),
+                CombatVitals::npc_default(spec.max_hp),
+                CastState::default(),
+                EnemyTelegraph::default(),
+            ),
+            (
+                initial_state,
+                PendingInput::default(),
+                Transform::from_translation(initial_state.position)
+                    .with_rotation(Quat::from_rotation_y(initial_state.yaw)),
+                ServerCombatState::new(initial_state.position, initial_state.yaw),
+                NpcBrain {
+                    home_position: initial_state.position,
+                    home_yaw: initial_state.yaw,
+                    aggro_radius: spec.aggro_radius,
+                    leash_radius: spec.leash_radius,
+                    attack_damage: spec.attack_damage,
+                    attack_range: spec.attack_range,
+                    attack_interval_ticks: spec.attack_interval_ticks,
+                    windup_ticks: spec.windup_ticks,
+                    telegraph_shape: spec.telegraph_shape,
+                    swing_cooldown_ticks: 0,
+                    move_speed_scale: 0.78,
+                    state: NpcAiState::Idle,
+                },
+            ),
+            (
+                Replicate::to_clients(NetworkTarget::All),
+                InterpolationTarget::to_clients(NetworkTarget::All),
+            ),
         ));
     }
 }
 
 /// Drives authoritative NPC movement intent (`PendingInput`) inside `SimSet::Input`
 /// so NPCs step through `mmo-sim`'s exact `avian3d` capsule controller.
+/// NPCs stand planted while winding up a telegraphed attack so players can sidestep it.
 pub(crate) fn drive_npc_ai_movement(
     players: Query<(&NetEntityId, &CharacterState, &CombatVitals, &UnitFaction), Without<NpcBrain>>,
     mut npcs: Query<(
         &CharacterState,
         &mut CombatVitals,
-        &mut CurrentTarget,
+        &EnemyTelegraph,
         &mut PendingInput,
         &mut NpcBrain,
     )>,
@@ -188,10 +231,19 @@ pub(crate) fn drive_npc_ai_movement(
         .map(|(id, state, _, _)| (id.0, state.position))
         .collect();
 
-    for (state, mut vitals, mut current_target, mut pending_input, mut brain) in &mut npcs {
+    for (state, mut vitals, telegraph, mut pending_input, mut brain) in &mut npcs {
         if !vitals.alive || brain.attack_damage == 0 {
             pending_input.0 = InputCommand {
                 yaw: state.yaw,
+                ..Default::default()
+            };
+            continue;
+        }
+
+        // Plant NPC feet and lock facing during a telegraphed wind-up so players can dodge!
+        if let Some(active) = telegraph.0 {
+            pending_input.0 = InputCommand {
+                yaw: active.yaw,
                 ..Default::default()
             };
             continue;
@@ -208,7 +260,6 @@ pub(crate) fn drive_npc_ai_movement(
 
                 if let Some((_, target_id)) = nearest {
                     brain.state = NpcAiState::Chasing(target_id);
-                    current_target.set_if_neq(CurrentTarget(Some(target_id)));
                     let mut next_vitals = *vitals;
                     next_vitals.in_combat = true;
                     vitals.set_if_neq(next_vitals);
@@ -230,7 +281,6 @@ pub(crate) fn drive_npc_ai_movement(
                 else {
                     // Target died, disconnected, or pulled past leash radius -> evade home at full HP.
                     brain.state = NpcAiState::Evading;
-                    current_target.set_if_neq(CurrentTarget(None));
                     let mut reset_vitals = *vitals;
                     reset_vitals.hp = reset_vitals.max_hp;
                     reset_vitals.in_combat = false;
@@ -238,7 +288,6 @@ pub(crate) fn drive_npc_ai_movement(
                     continue;
                 };
 
-                current_target.set_if_neq(CurrentTarget(Some(target_id)));
                 let desired_yaw = yaw_toward(state.position, target_pos).unwrap_or(state.yaw);
                 let dist = horizontal_distance(state.position, target_pos);
                 let move_forward = if dist > brain.attack_range * 0.78 {
@@ -257,7 +306,6 @@ pub(crate) fn drive_npc_ai_movement(
                 let dist_home = horizontal_distance(state.position, brain.home_position);
                 if dist_home <= 0.8 {
                     brain.state = NpcAiState::Idle;
-                    current_target.set_if_neq(CurrentTarget(None));
                     let mut reset_vitals = *vitals;
                     reset_vitals.hp = reset_vitals.max_hp;
                     reset_vitals.in_combat = false;

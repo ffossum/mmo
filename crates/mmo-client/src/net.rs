@@ -10,8 +10,7 @@ use mmo_protocol::{
     ActionError, ActionErrorKind, CancelCastRequest, CharacterState, ClientHello, CombatChannel,
     CombatEvent, CombatVitals, ControlChannel, DEFAULT_SERVER_PORT, DEV_PRIVATE_KEY, InputCommand,
     MmoProtocolPlugin, NETCODE_CLIENT_TIMEOUT_SECS, NETCODE_TOKEN_EXPIRE_SECS, PROTOCOL_ID,
-    PROTOCOL_VERSION, ServerWelcome, SetTargetRequest, ToggleAutoAttackRequest, UseAbilityRequest,
-    sim_tick_duration,
+    PROTOCOL_VERSION, ServerWelcome, UpdateCastAimRequest, UseAbilityRequest, sim_tick_duration,
 };
 use mmo_sim::{DEFAULT_WORLD_SEED, MmoSimPlugin, PendingInput, SimSet};
 
@@ -57,20 +56,18 @@ pub struct ReceivedWelcome(pub Option<ServerWelcome>);
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CombatInputSet;
 
-/// Headless-safe outbound queue for client combat requests flushed over `CombatChannel`.
+/// Headless-safe outbound queue for client aimed combat requests flushed over `CombatChannel`.
 #[derive(Resource, Debug, Default)]
 pub struct ClientCombatOutbox {
-    pub target_requests: Vec<SetTargetRequest>,
     pub ability_requests: Vec<UseAbilityRequest>,
-    pub auto_attack_requests: Vec<ToggleAutoAttackRequest>,
+    pub cast_aim_update: Option<UpdateCastAimRequest>,
     pub cancel_cast: bool,
 }
 
 impl ClientCombatOutbox {
     pub fn clear(&mut self) {
-        self.target_requests.clear();
         self.ability_requests.clear();
-        self.auto_attack_requests.clear();
+        self.cast_aim_update = None;
         self.cancel_cast = false;
     }
 }
@@ -301,9 +298,8 @@ fn receive_combat_messages(
 }
 
 type ClientCombatSenders<'a> = (
-    &'a mut MessageSender<SetTargetRequest>,
     &'a mut MessageSender<UseAbilityRequest>,
-    &'a mut MessageSender<ToggleAutoAttackRequest>,
+    &'a mut MessageSender<UpdateCastAimRequest>,
     &'a mut MessageSender<CancelCastRequest>,
 );
 
@@ -311,8 +307,7 @@ fn flush_combat_requests(
     mut outbox: ResMut<ClientCombatOutbox>,
     mut senders: Query<ClientCombatSenders<'_>, (With<ClientConnectionEntity>, With<Connected>)>,
 ) {
-    let Ok((mut target_tx, mut ability_tx, mut auto_tx, mut cancel_tx)) = senders.single_mut()
-    else {
+    let Ok((mut ability_tx, mut aim_tx, mut cancel_tx)) = senders.single_mut() else {
         return;
     };
 
@@ -320,11 +315,8 @@ fn flush_combat_requests(
         cancel_tx.send::<CombatChannel>(CancelCastRequest);
         outbox.cancel_cast = false;
     }
-    for req in outbox.target_requests.drain(..) {
-        target_tx.send::<CombatChannel>(req);
-    }
-    for req in outbox.auto_attack_requests.drain(..) {
-        auto_tx.send::<CombatChannel>(req);
+    if let Some(aim) = outbox.cast_aim_update.take() {
+        aim_tx.send::<CombatChannel>(aim);
     }
     for req in outbox.ability_requests.drain(..) {
         ability_tx.send::<CombatChannel>(req);

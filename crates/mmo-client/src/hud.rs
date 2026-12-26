@@ -178,6 +178,6 @@ fn update_debug_hud_text(
     let ghost_flag = if hud_state.show_ghost { "ON" } else { "OFF" };
 
     text.0 = format!(
-        "{status_line}\n{pos_line}\n{remotes_line}\nGhost (F4): {ghost_flag} | Toggle HUD: F3\nMove: WASD (Auto-Turn; Slow + Face Target While Casting) + Space | Camera: LMB Orbit, RMB Look, Scroll Zoom\nCombat: Tab / Click Target | 1-5 Abilities | T Auto-Attack | Esc Cancel/Untarget"
+        "{status_line}\n{pos_line}\n{remotes_line}\nGhost (F4): {ghost_flag} | Toggle HUD: F3\nCamera: Hold RMB Orbit + Face Cam | Scroll Zoom | Move: WASD + Space (Cursor Face in Combat/Cast)\nSkills (Aim at Cursor, 200ms Buffer): LMB/1 Cleave | 2 Fireball | 3 Quick Bolt | 4 Heal Ring | 5 Arcane Blast | Esc Cancel"
     );
 }

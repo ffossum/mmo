@@ -9,14 +9,15 @@ use lightyear::prelude::client::*;
 use lightyear::prelude::input::native::{ActionState, InputMarker};
 use lightyear::prelude::*;
 use mmo_protocol::{
-    AbilityId, ActionError, ActionErrorKind, CancelCastRequest, CastState, CharacterState,
-    ClientHello, CombatChannel, CombatEvent, CombatEventKind, CombatVitals, ControlChannel,
-    CurrentTarget, DEV_PRIVATE_KEY, EntityId, Faction, InputCommand, MmoProtocolPlugin,
-    NetEntityId, PROTOCOL_ID, PROTOCOL_VERSION, ServerWelcome, SetTargetRequest, UnitFaction,
-    UseAbilityRequest, sim_tick_duration,
+    AbilityId, ActionError, AimData, CastState, CharacterState, ClientHello, CombatChannel,
+    CombatEvent, CombatEventKind, CombatVitals, ControlChannel, DEV_PRIVATE_KEY, EntityId, Faction,
+    InputCommand, MmoProtocolPlugin, NetEntityId, PROTOCOL_ID, PROTOCOL_VERSION, ServerWelcome,
+    UnitFaction, UpdateCastAimRequest, UseAbilityRequest, sim_tick_duration,
 };
 use mmo_server::{MmoServerConfig, MmoServerPlugin, ServerBoundAddr};
-use mmo_sim::{DEFAULT_WORLD_SEED, MmoSimPlugin, PendingInput, SimSet, yaw_toward};
+use mmo_sim::{
+    DEFAULT_WORLD_SEED, MmoSimPlugin, PROJECTILE_MUZZLE_OFFSET_Y, PendingInput, SimSet, yaw_toward,
+};
 
 #[derive(Resource, Default)]
 struct TestDesiredInput(InputCommand);
@@ -164,7 +165,10 @@ fn build_client(server_addr: SocketAddr, client_id: u64, display_name: &str) -> 
                     }
                 },
                 |mut inbox: ResMut<TestCombatInbox>,
-                 mut event_rxs: Query<&mut MessageReceiver<CombatEvent>, With<TestClientEndpoint>>,
+                 mut event_rxs: Query<
+                    &mut MessageReceiver<CombatEvent>,
+                    With<TestClientEndpoint>,
+                >,
                  mut error_rxs: Query<
                     &mut MessageReceiver<ActionError>,
                     With<TestClientEndpoint>,
@@ -193,10 +197,18 @@ fn step_pair(server: &mut App, client: &mut App, duration: Duration) {
     }
 }
 
+fn server_unit_hp(server: &mut App, entity_id: EntityId) -> Option<u32> {
+    let world = server.world_mut();
+    let mut q = world.query::<(&NetEntityId, &CombatVitals)>();
+    q.iter(world)
+        .find(|(id, _)| id.0 == entity_id)
+        .map(|(_, v)| v.hp)
+}
+
 #[test]
-fn tab_target_fireball_interrupt_and_completion_replicate_authoritatively() {
+fn aimed_skillshots_hit_when_aimed_miss_when_wide_and_steer_during_cast() {
     let (mut server, addr) = build_server();
-    let mut client = build_client(addr, 7, "Mage");
+    let mut client = build_client(addr, 9, "Ranger");
 
     // 1. Wait for connection, player spawn, and Training Dummy replication.
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -229,51 +241,36 @@ fn tab_target_fireball_interrupt_and_completion_replicate_authoritatively() {
         std::thread::sleep(Duration::from_millis(8));
     };
 
-    // 2. Face the Training Dummy and set authoritative target.
-    let face_yaw = yaw_toward(player_pos, dummy_pos).unwrap();
-    client.world_mut().resource_mut::<TestDesiredInput>().0 = InputCommand {
-        yaw: face_yaw,
-        ..Default::default()
-    };
+    let dummy_hp_initial = server_unit_hp(&mut server, dummy_id).unwrap();
+
+    // 2. Fire Quick Bolt deliberately wide (+Z, away from Training Dummy) -> MUST MISS!
     {
         let world = client.world_mut();
         let mut q = world
-            .query_filtered::<&mut MessageSender<SetTargetRequest>, With<TestClientEndpoint>>();
+            .query_filtered::<&mut MessageSender<UseAbilityRequest>, With<TestClientEndpoint>>();
         q.single_mut(world)
             .unwrap()
-            .send::<CombatChannel>(SetTargetRequest {
-                target_id: Some(dummy_id),
+            .send::<CombatChannel>(UseAbilityRequest {
+                ability: AbilityId::Smite,
+                aim: AimData {
+                    yaw: std::f32::consts::PI,
+                    direction: Vec3::Z,
+                    ground_point: player_pos + Vec3::Z * 10.0,
+                },
             });
     }
-    step_pair(&mut server, &mut client, Duration::from_millis(350));
-
-    let local_entity = client.world().resource::<TestLocalPlayer>().0.unwrap();
-    let player_id = client
-        .world()
-        .resource::<TestWelcome>()
-        .0
-        .as_ref()
-        .unwrap()
-        .player_entity_id;
-    let server_target = {
-        let world = server.world_mut();
-        let mut q = world.query::<(&NetEntityId, &CurrentTarget)>();
-        q.iter(world)
-            .find(|(id, _)| id.0 == player_id)
-            .map(|(_, t)| *t)
-    };
+    step_pair(&mut server, &mut client, Duration::from_millis(900));
     assert_eq!(
-        server_target,
-        Some(CurrentTarget(Some(dummy_id))),
-        "server should have updated authoritative CurrentTarget on player {player_id}"
-    );
-    assert_eq!(
-        client.world().get::<CurrentTarget>(local_entity).copied(),
-        Some(CurrentTarget(Some(dummy_id))),
-        "server should replicate authoritative CurrentTarget back to client"
+        server_unit_hp(&mut server, dummy_id),
+        Some(dummy_hp_initial),
+        "skillshot aimed away from Training Dummy must miss completely"
     );
 
-    // 3. Start casting Fireball, then explicitly cancel it via CancelCastRequest (Esc).
+    // 3. Cast Fireball starting with a wide aim, then steer live aim onto Training Dummy mid-cast!
+    let muzzle = player_pos + Vec3::Y * PROJECTILE_MUZZLE_OFFSET_Y;
+    let to_dummy = (dummy_pos + Vec3::Y * PROJECTILE_MUZZLE_OFFSET_Y - muzzle).normalize();
+    let dummy_yaw = yaw_toward(player_pos, dummy_pos).unwrap();
+
     {
         let world = client.world_mut();
         let mut q = world
@@ -282,10 +279,16 @@ fn tab_target_fireball_interrupt_and_completion_replicate_authoritatively() {
             .unwrap()
             .send::<CombatChannel>(UseAbilityRequest {
                 ability: AbilityId::Fireball,
-                target_id: Some(dummy_id),
+                aim: AimData {
+                    yaw: std::f32::consts::PI,
+                    direction: Vec3::Z,
+                    ground_point: player_pos + Vec3::Z * 10.0,
+                },
             });
     }
     step_pair(&mut server, &mut client, Duration::from_millis(250));
+
+    let local_entity = client.world().resource::<TestLocalPlayer>().0.unwrap();
     assert!(
         client
             .world()
@@ -294,67 +297,33 @@ fn tab_target_fireball_interrupt_and_completion_replicate_authoritatively() {
         "Fireball cast bar should replicate as active"
     );
 
+    // Steer aim directly onto the Training Dummy mid-cast!
     {
         let world = client.world_mut();
         let mut q = world
-            .query_filtered::<&mut MessageSender<CancelCastRequest>, With<TestClientEndpoint>>();
+            .query_filtered::<&mut MessageSender<UpdateCastAimRequest>, With<TestClientEndpoint>>();
         q.single_mut(world)
             .unwrap()
-            .send::<CombatChannel>(CancelCastRequest);
-    }
-    step_pair(&mut server, &mut client, Duration::from_millis(250));
-
-    let cancelled_err = client
-        .world()
-        .resource::<TestCombatInbox>()
-        .errors
-        .iter()
-        .any(|e| e.reason == ActionErrorKind::Cancelled);
-    assert!(
-        cancelled_err,
-        "explicit CancelCastRequest (Esc) must cancel the active cast"
-    );
-
-    // 4. Wait for GCD to finish, then cast Fireball WHILE MOVING at slowed backpedal speed.
-    step_pair(&mut server, &mut client, Duration::from_millis(1200));
-    let dummy_hp_before = server_unit_hp(&mut server, dummy_id).unwrap();
-
-    {
-        let world = client.world_mut();
-        let mut q = world
-            .query_filtered::<&mut MessageSender<UseAbilityRequest>, With<TestClientEndpoint>>();
-        q.single_mut(world)
-            .unwrap()
-            .send::<CombatChannel>(UseAbilityRequest {
-                ability: AbilityId::Fireball,
-                target_id: Some(dummy_id),
+            .send::<CombatChannel>(UpdateCastAimRequest {
+                aim: AimData {
+                    yaw: dummy_yaw,
+                    direction: to_dummy,
+                    ground_point: dummy_pos,
+                },
             });
     }
-    step_pair(&mut server, &mut client, Duration::from_millis(200));
 
-    // Strafe sideways while facing the Training Dummy during the cast — must NOT interrupt!
-    client.world_mut().resource_mut::<TestDesiredInput>().0 = InputCommand {
-        move_right: 1.0,
-        yaw: face_yaw,
-        ..Default::default()
-    };
-    step_pair(&mut server, &mut client, Duration::from_millis(600));
-    client.world_mut().resource_mut::<TestDesiredInput>().0 = InputCommand {
-        yaw: face_yaw,
-        ..Default::default()
-    };
-
-    // Wait for remaining cast time + replication.
-    step_pair(&mut server, &mut client, Duration::from_millis(1800));
+    // Wait for cast release + 3D projectile flight (~9m at 24 m/s = ~0.38s) + replication.
+    step_pair(&mut server, &mut client, Duration::from_millis(1900));
 
     let dummy_hp_after = server_unit_hp(&mut server, dummy_id).unwrap();
     assert_eq!(
-        dummy_hp_before - dummy_hp_after,
+        dummy_hp_initial - dummy_hp_after,
         AbilityId::Fireball.spec().amount,
-        "Fireball cast while moving must complete and deal exact authoritative damage"
+        "steered Fireball projectile must collide with Training Dummy and deal exact damage"
     );
 
-    let hit_event_seen = client
+    let impact_seen = client
         .world()
         .resource::<TestCombatInbox>()
         .events
@@ -362,25 +331,73 @@ fn tab_target_fireball_interrupt_and_completion_replicate_authoritatively() {
         .any(|e| {
             matches!(
                 e.kind,
-                CombatEventKind::AbilityHit {
-                    target,
+                CombatEventKind::ProjectileImpact {
                     ability: AbilityId::Fireball,
-                    amount,
-                    is_heal: false,
                     ..
-                } if target == dummy_id && amount == AbilityId::Fireball.spec().amount
+                }
             )
         });
     assert!(
-        hit_event_seen,
-        "client should receive authoritative CombatEventKind::AbilityHit for Fireball"
+        impact_seen,
+        "client should receive authoritative CombatEventKind::ProjectileImpact"
     );
-}
 
-fn server_unit_hp(server: &mut App, entity_id: EntityId) -> Option<u32> {
-    let world = server.world_mut();
-    let mut q = world.query::<(&NetEntityId, &CombatVitals)>();
-    q.iter(world)
-        .find(|(id, _)| id.0 == entity_id)
-        .map(|(_, v)| v.hp)
+    // 4. Verify 200ms server-side input buffer: fire Strike (triggers 0.6s GCD), wait 0.48s
+    // (~120ms remaining on GCD -> inside 200ms buffer window), press Quick Bolt aimed at dummy,
+    // and verify it fires seamlessly with ZERO OnGcd error and deals Quick Bolt damage!
+    client
+        .world_mut()
+        .resource_mut::<TestCombatInbox>()
+        .errors
+        .clear();
+    let hp_before_buffer = server_unit_hp(&mut server, dummy_id).unwrap();
+    {
+        let world = client.world_mut();
+        let mut q = world
+            .query_filtered::<&mut MessageSender<UseAbilityRequest>, With<TestClientEndpoint>>();
+        q.single_mut(world)
+            .unwrap()
+            .send::<CombatChannel>(UseAbilityRequest {
+                ability: AbilityId::Strike,
+                aim: AimData {
+                    yaw: dummy_yaw,
+                    direction: to_dummy,
+                    ground_point: dummy_pos,
+                },
+            });
+    }
+    step_pair(&mut server, &mut client, Duration::from_millis(480));
+    {
+        let world = client.world_mut();
+        let mut q = world
+            .query_filtered::<&mut MessageSender<UseAbilityRequest>, With<TestClientEndpoint>>();
+        q.single_mut(world)
+            .unwrap()
+            .send::<CombatChannel>(UseAbilityRequest {
+                ability: AbilityId::Smite,
+                aim: AimData {
+                    yaw: dummy_yaw,
+                    direction: to_dummy,
+                    ground_point: dummy_pos,
+                },
+            });
+    }
+    step_pair(&mut server, &mut client, Duration::from_millis(900));
+
+    let gcd_err = client
+        .world()
+        .resource::<TestCombatInbox>()
+        .errors
+        .iter()
+        .any(|e| e.reason == mmo_protocol::ActionErrorKind::OnGcd);
+    assert!(
+        !gcd_err,
+        "ability pressed inside 200ms buffer window must queue instead of failing with OnGcd"
+    );
+    let hp_after_buffer = server_unit_hp(&mut server, dummy_id).unwrap();
+    assert_eq!(
+        hp_before_buffer - hp_after_buffer,
+        AbilityId::Smite.spec().amount,
+        "buffered Quick Bolt must fire immediately when GCD ends and hit Training Dummy"
+    );
 }

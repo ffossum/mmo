@@ -4,16 +4,19 @@ use bevy::prelude::*;
 use lightyear::prelude::server::*;
 use lightyear::prelude::*;
 use mmo_protocol::{
-    AUTO_ATTACK_DAMAGE, AUTO_ATTACK_INTERVAL_TICKS, AUTO_ATTACK_RANGE, AbilityId, ActionError,
-    ActionErrorKind, ActiveCast, COMBAT_DROP_TICKS, CancelCastRequest, CastState, CharacterState,
-    CombatChannel, CombatCooldowns, CombatEvent, CombatEventKind, CombatVitals, CurrentTarget,
-    EntityId, FACING_HALF_ANGLE_RAD, Faction, GCD_TICKS, NPC_RESPAWN_TICKS, NetEntityId,
-    PLAYER_RESPAWN_TICKS, SetTargetRequest, ToggleAutoAttackRequest, UnitFaction,
+    AbilityDelivery, AbilityId, ActionError, ActionErrorKind, ActiveCast, ActiveTelegraph, AimData,
+    COMBAT_DROP_TICKS, CancelCastRequest, CastState, CharacterState, CombatChannel,
+    CombatCooldowns, CombatEvent, CombatEventKind, CombatVitals, EnemyTelegraph, EntityId, Faction,
+    GCD_TICKS, INPUT_BUFFER_TICKS, MELEE_CLEAVE_HALF_ANGLE_RAD, NPC_RESPAWN_TICKS, NetEntityId,
+    PLAYER_RESPAWN_TICKS, ProjectileState, TelegraphShape, UnitFaction, UpdateCastAimRequest,
     UseAbilityRequest,
 };
 use mmo_sim::{
-    CasterSnapshot, SimTick, SpatialQuery, TargetSnapshot, has_line_of_sight, horizontal_distance,
-    is_facing_target, validate_ability_start, validate_cast_completion, world_static_filter,
+    PROJECTILE_MUZZLE_OFFSET_Y, ProjectileStepOutcome, SIM_DT, SimTick, SpatialQuery,
+    SpatialQueryFilter, UnitHitbox, clamp_ground_aim_point, horizontal_distance,
+    resolve_ground_aoe_hits, resolve_melee_cleave_hits, resolve_telegraph_hits,
+    step_projectile_segment, validate_ability_start, validate_cast_completion, world_static_filter,
+    yaw_toward,
 };
 
 use crate::npcs::{NpcAiState, NpcBrain};
@@ -24,15 +27,16 @@ const OOC_HP_REGEN_PER_HALF_SEC: u32 = 8;
 const OOC_MANA_REGEN_PER_HALF_SEC: u32 = 8;
 const IC_MANA_REGEN_PER_HALF_SEC: u32 = 2;
 
-/// Server-only per-unit combat timing & respawn metadata (never replicated).
+/// Server-only per-unit combat timing, input buffer, & respawn metadata (never replicated).
 #[derive(Component, Debug, Clone, Copy)]
 pub struct ServerCombatState {
     pub last_combat_tick: u64,
     pub respawn_at_tick: Option<u64>,
-    pub auto_attack_cooldown_ticks: u16,
     pub regen_accum_ticks: u16,
     pub spawn_position: Vec3,
     pub spawn_yaw: f32,
+    /// Server-side ability input buffer (queues abilities pressed slightly before GCD/CD/cast ends).
+    pub buffered_ability: Option<(UseAbilityRequest, u16)>,
 }
 
 impl ServerCombatState {
@@ -41,12 +45,23 @@ impl ServerCombatState {
         Self {
             last_combat_tick: 0,
             respawn_at_tick: None,
-            auto_attack_cooldown_ticks: 0,
             regen_accum_ticks: 0,
             spawn_position,
             spawn_yaw,
+            buffered_ability: None,
         }
     }
+}
+
+/// Server-only authoritative metadata for a flying 3D skillshot projectile.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct ServerProjectile {
+    pub ability: AbilityId,
+    pub owner_id: EntityId,
+    pub owner_faction: Faction,
+    pub hit_radius: f32,
+    pub damage: u32,
+    pub remaining_distance: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -58,32 +73,8 @@ struct UnitRow {
     yaw: f32,
     faction: Faction,
     vitals: CombatVitals,
-    target: Option<EntityId>,
     cast: Option<ActiveCast>,
     cooldowns: CombatCooldowns,
-}
-
-impl UnitRow {
-    fn as_caster(&self) -> CasterSnapshot {
-        CasterSnapshot {
-            entity_id: self.entity_id,
-            position: self.position,
-            yaw: self.yaw,
-            faction: self.faction,
-            vitals: self.vitals,
-            cooldowns: self.cooldowns,
-            is_casting: self.cast.is_some(),
-        }
-    }
-
-    fn as_target(&self) -> TargetSnapshot {
-        TargetSnapshot {
-            entity_id: self.entity_id,
-            position: self.position,
-            faction: self.faction,
-            alive: self.vitals.alive,
-        }
-    }
 }
 
 type UnitCombatQueryItem<'a> = (
@@ -94,8 +85,8 @@ type UnitCombatQueryItem<'a> = (
     &'a mut Transform,
     &'a UnitFaction,
     &'a mut CombatVitals,
-    &'a mut CurrentTarget,
     &'a mut CastState,
+    Option<&'a mut EnemyTelegraph>,
     Option<&'a mut CombatCooldowns>,
     &'a mut ServerCombatState,
     Option<&'a mut NpcBrain>,
@@ -112,22 +103,17 @@ pub(crate) struct IncomingCombatCommands {
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum IncomingCombatCommand {
     CancelCast,
-    SetTarget(SetTargetRequest),
-    ToggleAutoAttack(ToggleAutoAttackRequest),
+    UpdateCastAim(UpdateCastAimRequest),
     UseAbility(UseAbilityRequest),
 }
 
-/// Drains reliable `CombatChannel` messages every `Update` frame into `IncomingCombatCommands`
-/// so no message is ever lost between 30 Hz `FixedUpdate` ticks when `lightyear` clears
-/// `MessageReceiver` buffers in `Last`.
-///
+/// Drains reliable `CombatChannel` messages every `Update` frame into `IncomingCombatCommands`.
 /// Separate queries are required because `lightyear 0.31` attaches each `MessageReceiver<M>`
-/// lazily when the first message of type `M` arrives on a link.
+/// lazily when the first payload of type `M` arrives on a link.
 pub(crate) fn drain_client_combat_messages(
     mut queue: ResMut<IncomingCombatCommands>,
     mut cancel_rxs: Query<(Entity, &mut MessageReceiver<CancelCastRequest>), With<LinkOf>>,
-    mut target_rxs: Query<(Entity, &mut MessageReceiver<SetTargetRequest>), With<LinkOf>>,
-    mut auto_rxs: Query<(Entity, &mut MessageReceiver<ToggleAutoAttackRequest>), With<LinkOf>>,
+    mut aim_rxs: Query<(Entity, &mut MessageReceiver<UpdateCastAimRequest>), With<LinkOf>>,
     mut ability_rxs: Query<(Entity, &mut MessageReceiver<UseAbilityRequest>), With<LinkOf>>,
 ) {
     for (link_entity, mut rx) in &mut cancel_rxs {
@@ -137,18 +123,11 @@ pub(crate) fn drain_client_combat_messages(
                 .push((link_entity, IncomingCombatCommand::CancelCast));
         }
     }
-    for (link_entity, mut rx) in &mut target_rxs {
+    for (link_entity, mut rx) in &mut aim_rxs {
         for req in rx.receive() {
             queue
                 .commands
-                .push((link_entity, IncomingCombatCommand::SetTarget(req)));
-        }
-    }
-    for (link_entity, mut rx) in &mut auto_rxs {
-        for req in rx.receive() {
-            queue
-                .commands
-                .push((link_entity, IncomingCombatCommand::ToggleAutoAttack(req)));
+                .push((link_entity, IncomingCombatCommand::UpdateCastAim(req)));
         }
     }
     for (link_entity, mut rx) in &mut ability_rxs {
@@ -160,36 +139,69 @@ pub(crate) fn drain_client_combat_messages(
     }
 }
 
-/// Main server-authoritative 30 Hz combat resolution system executed in `SimSet::PostStep`.
-#[allow(clippy::too_many_arguments)]
+/// Returns `true` when an ability rejected for `OnGcd`, `AlreadyCasting`, or `OnCooldown`
+/// will become ready within `INPUT_BUFFER_TICKS` (and caster is alive with enough mana).
+#[must_use]
+pub fn should_buffer_ability(
+    ability: AbilityId,
+    vitals: CombatVitals,
+    cooldowns: CombatCooldowns,
+    cast: Option<ActiveCast>,
+) -> bool {
+    let spec = ability.spec();
+    if !vitals.alive || vitals.mana < spec.mana_cost {
+        return false;
+    }
+    let cast_rem = cast.map_or(0, |c| c.total_ticks.saturating_sub(c.elapsed_ticks));
+    let gcd_rem = if spec.triggers_gcd {
+        cooldowns.gcd_remaining_ticks
+    } else {
+        0
+    };
+    let cd_rem = cooldowns.remaining_for(ability);
+    let max_wait = cast_rem.max(gcd_rem).max(cd_rem);
+    max_wait > 0 && max_wait <= INPUT_BUFFER_TICKS
+}
+
+/// Main server-authoritative 30 Hz action-combat, input buffer, telegraph, & projectile loop.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn process_combat_tick(
+    mut commands: Commands,
     sim_tick: Res<SimTick>,
     spatial_query: SpatialQuery,
     mut incoming: ResMut<IncomingCombatCommands>,
     mut error_senders: Query<&mut MessageSender<ActionError>, With<LinkOf>>,
     mut event_senders: Query<&mut MessageSender<CombatEvent>, (With<LinkOf>, With<Connected>)>,
     mut units: Query<UnitCombatQueryItem<'_>>,
+    mut projectiles: Query<
+        (
+            Entity,
+            &mut ProjectileState,
+            &mut ServerProjectile,
+            &mut Transform,
+        ),
+        Without<CharacterState>,
+    >,
 ) {
     let now = sim_tick.0;
     let now_raw = now.raw();
-    let los_filter = world_static_filter();
+    let world_filter = world_static_filter();
 
-    // 1. Step per-unit cooldowns & swing timers cleanly (using set_if_neq for zero idle traffic).
-    for (_, _, _, _, _, _, _, _, _, cooldowns, mut server_state, npc_brain) in &mut units {
+    // 1. Step per-unit cooldowns & NPC swing timers cleanly (zero idle mutations via set_if_neq).
+    for (_, _, _, _, _, _, _, _, _, cooldowns, _, npc_brain) in &mut units {
         if let Some(mut cd) = cooldowns {
             let stepped = cd.stepped();
             cd.set_if_neq(stepped);
         }
-        server_state.auto_attack_cooldown_ticks =
-            server_state.auto_attack_cooldown_ticks.saturating_sub(1);
         if let Some(mut brain) = npc_brain {
             brain.swing_cooldown_ticks = brain.swing_cooldown_ticks.saturating_sub(1);
         }
     }
 
-    // 2. Build a fast read-only snapshot indexed by EntityId + link_entity -> EntityId.
+    // 2. Build fast snapshots indexed by EntityId + hitbox list.
     let mut snapshot_by_id: HashMap<EntityId, UnitRow> = HashMap::new();
     let mut player_id_by_link: HashMap<Entity, EntityId> = HashMap::new();
+    let mut hitboxes: Vec<UnitHitbox> = Vec::new();
     for (
         ecs_entity,
         net_id,
@@ -198,8 +210,8 @@ pub(crate) fn process_combat_tick(
         _,
         faction,
         vitals,
-        target,
         cast,
+        _,
         cooldowns,
         _,
         _,
@@ -219,17 +231,22 @@ pub(crate) fn process_combat_tick(
                 yaw: char_state.yaw,
                 faction: faction.0,
                 vitals: *vitals,
-                target: target.0,
                 cast: cast.0,
                 cooldowns: cooldowns.copied().unwrap_or_default(),
             },
         );
+        hitboxes.push(UnitHitbox {
+            entity_id: net_id.0,
+            position: char_state.position,
+            faction: faction.0,
+            alive: vitals.alive,
+        });
     }
 
     let mut pending_errors: Vec<(Entity, ActionErrorKind)> = Vec::new();
     let mut pending_events: Vec<CombatEventKind> = Vec::new();
 
-    // 3. Process queued client combat commands received since the previous fixed tick.
+    // 3. Process queued client aimed combat commands.
     for (link_entity, cmd) in incoming.commands.drain(..) {
         let Some(&player_id) = player_id_by_link.get(&link_entity) else {
             continue;
@@ -238,68 +255,35 @@ pub(crate) fn process_combat_tick(
         match cmd {
             IncomingCombatCommand::CancelCast => {
                 if let Some(row) = snapshot_by_id.get_mut(&player_id)
-                    && let Some(active) = row.cast.take()
-                {
-                    if let Ok((_, _, _, _, _, _, _, _, mut cast, _, _, _)) =
+                    && let Ok((_, _, _, _, _, _, _, mut cast, _, _, mut srv, _)) =
                         units.get_mut(row.ecs_entity)
-                    {
+                {
+                    srv.buffered_ability = None;
+                    if let Some(active) = row.cast.take() {
                         cast.set_if_neq(CastState(None));
+                        pending_errors.push((link_entity, ActionErrorKind::Cancelled));
+                        pending_events.push(CombatEventKind::CastInterrupted {
+                            caster: player_id,
+                            ability: active.ability,
+                        });
                     }
-                    pending_errors.push((link_entity, ActionErrorKind::Cancelled));
-                    pending_events.push(CombatEventKind::CastInterrupted {
-                        caster: player_id,
-                        ability: active.ability,
-                    });
                 }
             }
-            IncomingCombatCommand::SetTarget(req) => {
-                let valid_target = req.target_id.filter(|id| snapshot_by_id.contains_key(id));
-                let Some(row_copy) = snapshot_by_id.get(&player_id).copied() else {
-                    continue;
-                };
-                let keep_auto = valid_target
-                    .and_then(|id| snapshot_by_id.get(&id))
-                    .is_some_and(|t| row_copy.faction.is_hostile_to(t.faction) && t.alive());
-
+            IncomingCombatCommand::UpdateCastAim(req) => {
                 if let Some(row) = snapshot_by_id.get_mut(&player_id) {
-                    row.target = valid_target;
-                    if let Ok((_, _, _, _, _, _, _, mut curr_target, _, cooldowns, _, _)) =
-                        units.get_mut(row.ecs_entity)
-                    {
-                        curr_target.set_if_neq(CurrentTarget(valid_target));
-                        // Clearing or switching to a non-hostile target turns off auto-attack.
-                        if !keep_auto && let Some(mut cd) = cooldowns {
-                            let mut next_cd = *cd;
-                            next_cd.auto_attack_active = false;
-                            cd.set_if_neq(next_cd);
-                            row.cooldowns = next_cd;
+                    let sanitized = req.aim.sanitized(row.position);
+                    if let Some(mut active) = row.cast {
+                        active.aim = sanitized;
+                        row.cast = Some(active);
+                        if let Ok((_, _, _, _, _, _, _, mut cast, _, _, mut srv, _)) =
+                            units.get_mut(row.ecs_entity)
+                        {
+                            cast.set_if_neq(CastState(Some(active)));
+                            // Keep any buffered follow-up ability aimed at the live cursor too!
+                            if let Some((ref mut buf_req, _)) = srv.buffered_ability {
+                                buf_req.aim = sanitized;
+                            }
                         }
-                    }
-                }
-            }
-            IncomingCombatCommand::ToggleAutoAttack(req) => {
-                let Some(&row) = snapshot_by_id.get(&player_id) else {
-                    continue;
-                };
-                if !row.vitals.alive {
-                    pending_errors.push((link_entity, ActionErrorKind::CasterDead));
-                    continue;
-                }
-                let enable = if req.enabled {
-                    row.target
-                        .and_then(|id| snapshot_by_id.get(&id))
-                        .is_some_and(|t| row.faction.is_hostile_to(t.faction) && t.alive())
-                } else {
-                    false
-                };
-                if let Ok((_, _, _, _, _, _, _, _, _, Some(mut cd), _, _)) =
-                    units.get_mut(row.ecs_entity)
-                {
-                    let mut next_cd = *cd;
-                    next_cd.auto_attack_active = enable;
-                    cd.set_if_neq(next_cd);
-                    if let Some(r) = snapshot_by_id.get_mut(&player_id) {
-                        r.cooldowns = next_cd;
                     }
                 }
             }
@@ -307,76 +291,45 @@ pub(crate) fn process_combat_tick(
                 let Some(&caster_row) = snapshot_by_id.get(&player_id) else {
                     continue;
                 };
-                let explicit_id = req.target_id.or(caster_row.target);
-                let explicit_target = explicit_id
-                    .and_then(|id| snapshot_by_id.get(&id))
-                    .map(UnitRow::as_target);
-
-                let spec = req.ability.spec();
-                let caster_snap = caster_row.as_caster();
-                let validation = validate_ability_start(
+                match validate_ability_start(
                     req.ability,
-                    &caster_snap,
-                    explicit_target.as_ref(),
-                    || {
-                        explicit_target.is_none_or(|t| {
-                            has_line_of_sight(
-                                caster_row.position,
-                                t.position,
-                                &spatial_query,
-                                &los_filter,
-                            )
-                        })
-                    },
-                );
-
-                match validation {
-                    Err(reason) => {
-                        pending_errors.push((link_entity, reason));
-                    }
-                    Ok(resolved_target_id) => {
-                        // Start GCD & optional auto-attack immediately on cast/use start (Classic WoW).
-                        if let Ok((_, _, _, _, _, _, _, _, mut cast_comp, Some(mut cd), _, _)) =
+                    caster_row.vitals,
+                    caster_row.cooldowns,
+                    caster_row.cast.is_some(),
+                ) {
+                    Ok(()) => {
+                        if let Ok((_, _, _, _, _, _, _, _, _, _, mut srv, _)) =
                             units.get_mut(caster_row.ecs_entity)
                         {
-                            let mut next_cd = *cd;
-                            if spec.triggers_gcd {
-                                next_cd.gcd_remaining_ticks = GCD_TICKS;
-                            }
-                            if spec.enables_auto_attack {
-                                next_cd.auto_attack_active = true;
-                            }
-                            if spec.is_casted() {
-                                let active = ActiveCast {
-                                    ability: req.ability,
-                                    target_id: resolved_target_id,
-                                    elapsed_ticks: 0,
-                                    total_ticks: spec.cast_ticks,
-                                };
-                                cast_comp.set_if_neq(CastState(Some(active)));
-                                if let Some(r) = snapshot_by_id.get_mut(&player_id) {
-                                    r.cast = Some(active);
-                                }
-                            } else if spec.cooldown_ticks > 0 {
-                                next_cd.ability_remaining_ticks[req.ability.index()] =
-                                    spec.cooldown_ticks;
-                            }
-                            cd.set_if_neq(next_cd);
-                            if let Some(r) = snapshot_by_id.get_mut(&player_id) {
-                                r.cooldowns = next_cd;
-                            }
+                            srv.buffered_ability = None;
                         }
-
-                        if !spec.is_casted() {
-                            execute_ability_effect(
-                                req.ability,
-                                player_id,
-                                resolved_target_id,
-                                now_raw,
-                                &mut snapshot_by_id,
-                                &mut units,
-                                &mut pending_events,
-                            );
+                        trigger_ability_now(
+                            &mut commands,
+                            req,
+                            player_id,
+                            now_raw,
+                            &hitboxes,
+                            &spatial_query,
+                            &world_filter,
+                            &mut snapshot_by_id,
+                            &mut units,
+                            &mut pending_events,
+                        );
+                    }
+                    Err(reason) => {
+                        if should_buffer_ability(
+                            req.ability,
+                            caster_row.vitals,
+                            caster_row.cooldowns,
+                            caster_row.cast,
+                        ) {
+                            if let Ok((_, _, _, _, _, _, _, _, _, _, mut srv, _)) =
+                                units.get_mut(caster_row.ecs_entity)
+                            {
+                                srv.buffered_ability = Some((req, INPUT_BUFFER_TICKS));
+                            }
+                        } else {
+                            pending_errors.push((link_entity, reason));
                         }
                     }
                 }
@@ -384,8 +337,7 @@ pub(crate) fn process_combat_tick(
         }
     }
 
-    // 4. Advance active casts (movement is allowed at slowed backpedal speed; only death or
-    // explicit CancelCastRequest interrupts an active cast).
+    // 4. Advance active casts (moveable at 65% speed; only death or CancelCast interrupts).
     let active_casters: Vec<EntityId> = snapshot_by_id
         .values()
         .filter(|r| r.cast.is_some())
@@ -401,10 +353,11 @@ pub(crate) fn process_combat_tick(
         };
 
         if !caster_row.vitals.alive {
-            if let Ok((_, _, _, _, _, _, _, _, mut cast_comp, _, _, _)) =
+            if let Ok((_, _, _, _, _, _, _, mut cast_comp, _, _, mut srv, _)) =
                 units.get_mut(caster_row.ecs_entity)
             {
                 cast_comp.set_if_neq(CastState(None));
+                srv.buffered_ability = None;
             }
             if let Some(r) = snapshot_by_id.get_mut(&caster_id) {
                 r.cast = None;
@@ -421,7 +374,7 @@ pub(crate) fn process_combat_tick(
 
         active.elapsed_ticks = active.elapsed_ticks.saturating_add(1);
         if active.elapsed_ticks < active.total_ticks {
-            if let Ok((_, _, _, _, _, _, _, _, mut cast_comp, _, _, _)) =
+            if let Ok((_, _, _, _, _, _, _, mut cast_comp, _, _, _, _)) =
                 units.get_mut(caster_row.ecs_entity)
             {
                 cast_comp.set_if_neq(CastState(Some(active)));
@@ -432,8 +385,8 @@ pub(crate) fn process_combat_tick(
             continue;
         }
 
-        // Cast reached completion: clear cast bar and re-validate range/facing/LoS/mana.
-        if let Ok((_, _, _, _, _, _, _, _, mut cast_comp, _, _, _)) =
+        // Cast complete -> clear cast bar and release aimed skillshot using latest aim.
+        if let Ok((_, _, _, _, _, _, _, mut cast_comp, _, _, _, _)) =
             units.get_mut(caster_row.ecs_entity)
         {
             cast_comp.set_if_neq(CastState(None));
@@ -442,25 +395,13 @@ pub(crate) fn process_combat_tick(
             r.cast = None;
         }
 
-        let target_snap = active
-            .target_id
-            .and_then(|id| snapshot_by_id.get(&id))
-            .map(UnitRow::as_target);
-        let caster_snap = caster_row.as_caster();
-        let completion =
-            validate_cast_completion(active.ability, &caster_snap, target_snap.as_ref(), || {
-                target_snap.is_none_or(|t| {
-                    has_line_of_sight(caster_row.position, t.position, &spatial_query, &los_filter)
-                })
-            });
-
-        match completion {
+        match validate_cast_completion(active.ability, caster_row.vitals) {
             Err(reason) => {
                 if let Some(link) = caster_row.owner_link {
                     pending_errors.push((link, reason));
                 }
             }
-            Ok(resolved_target) => {
+            Ok(()) => {
                 let spec = active.ability.spec();
                 if spec.cooldown_ticks > 0
                     && let Ok((_, _, _, _, _, _, _, _, _, Some(mut cd), _, _)) =
@@ -469,12 +410,19 @@ pub(crate) fn process_combat_tick(
                     let mut next_cd = *cd;
                     next_cd.ability_remaining_ticks[active.ability.index()] = spec.cooldown_ticks;
                     cd.set_if_neq(next_cd);
+                    if let Some(r) = snapshot_by_id.get_mut(&caster_id) {
+                        r.cooldowns = next_cd;
+                    }
                 }
-                execute_ability_effect(
+                execute_aimed_ability(
+                    &mut commands,
                     active.ability,
                     caster_id,
-                    resolved_target,
+                    active.aim,
                     now_raw,
+                    &hitboxes,
+                    &spatial_query,
+                    &world_filter,
                     &mut snapshot_by_id,
                     &mut units,
                     &mut pending_events,
@@ -483,101 +431,204 @@ pub(crate) fn process_combat_tick(
         }
     }
 
-    // 5. Resolve melee auto-attacks for players and chasing hostile NPCs.
-    let all_ids: Vec<EntityId> = snapshot_by_id.keys().copied().collect();
-    for attacker_id in all_ids {
-        let Some(&attacker) = snapshot_by_id.get(&attacker_id) else {
+    // 4b. Drain server-side input buffers: fire buffered abilities the exact tick they become ready.
+    let buffered_players: Vec<(EntityId, UseAbilityRequest)> = units
+        .iter()
+        .filter_map(|(_, net_id, _, _, _, _, _, _, _, _, srv, _)| {
+            srv.buffered_ability.map(|(req, _)| (net_id.0, req))
+        })
+        .collect();
+
+    for (player_id, req) in buffered_players {
+        let Some(&caster_row) = snapshot_by_id.get(&player_id) else {
             continue;
         };
-        if !attacker.vitals.alive || attacker.cast.is_some() {
-            continue;
-        }
-
-        if attacker.faction == Faction::Player {
-            if !attacker.cooldowns.auto_attack_active {
-                continue;
-            }
-            let Some(target_id) = attacker.target else {
-                continue;
-            };
-            let Some(&target) = snapshot_by_id.get(&target_id) else {
-                continue;
-            };
-            if !target.alive() || !attacker.faction.is_hostile_to(target.faction) {
-                if let Ok((_, _, _, _, _, _, _, _, _, Some(mut cd), _, _)) =
-                    units.get_mut(attacker.ecs_entity)
-                {
-                    let mut next_cd = *cd;
-                    next_cd.auto_attack_active = false;
-                    cd.set_if_neq(next_cd);
-                }
-                continue;
-            }
-
-            let swing_ready = units
-                .get(attacker.ecs_entity)
-                .map(|u| u.10.auto_attack_cooldown_ticks == 0)
-                .unwrap_or(false);
-            if !swing_ready {
-                continue;
-            }
-
-            if horizontal_distance(attacker.position, target.position) <= AUTO_ATTACK_RANGE
-                && is_facing_target(
-                    attacker.position,
-                    attacker.yaw,
-                    target.position,
-                    FACING_HALF_ANGLE_RAD,
-                )
+        if validate_ability_start(
+            req.ability,
+            caster_row.vitals,
+            caster_row.cooldowns,
+            caster_row.cast.is_some(),
+        )
+        .is_ok()
+        {
+            if let Ok((_, _, _, _, _, _, _, _, _, _, mut srv, _)) =
+                units.get_mut(caster_row.ecs_entity)
             {
-                if let Ok((_, _, _, _, _, _, _, _, _, _, mut srv, _)) =
-                    units.get_mut(attacker.ecs_entity)
-                {
-                    srv.auto_attack_cooldown_ticks = AUTO_ATTACK_INTERVAL_TICKS;
-                    srv.last_combat_tick = now_raw;
+                srv.buffered_ability = None;
+            }
+            trigger_ability_now(
+                &mut commands,
+                req,
+                player_id,
+                now_raw,
+                &hitboxes,
+                &spatial_query,
+                &world_filter,
+                &mut snapshot_by_id,
+                &mut units,
+                &mut pending_events,
+            );
+        } else if let Ok((_, _, _, _, _, _, _, _, _, _, mut srv, _)) =
+            units.get_mut(caster_row.ecs_entity)
+            && let Some((_, ref mut ttl)) = srv.buffered_ability
+        {
+            *ttl = ttl.saturating_sub(1);
+            if *ttl == 0 || !caster_row.vitals.alive {
+                srv.buffered_ability = None;
+            }
+        }
+    }
+
+    // 5. Step all flying server-authoritative 3D projectiles (swept capsule + world collision).
+    for (proj_entity, mut proj_state, mut srv_proj, mut proj_tf) in &mut projectiles {
+        let outcome = step_projectile_segment(
+            proj_state.position,
+            proj_state.velocity,
+            SIM_DT,
+            srv_proj.hit_radius,
+            srv_proj.owner_id,
+            srv_proj.owner_faction,
+            &hitboxes,
+            &spatial_query,
+            &world_filter,
+        );
+
+        match outcome {
+            ProjectileStepOutcome::InFlight(next_pos) => {
+                let traveled = proj_state.position.distance(next_pos);
+                srv_proj.remaining_distance -= traveled;
+                if srv_proj.remaining_distance <= 0.0 {
+                    commands.entity(proj_entity).despawn();
+                } else {
+                    proj_state.position = next_pos;
+                    proj_tf.translation = next_pos;
                 }
-                mark_unit_in_combat(attacker.ecs_entity, now_raw, &mut units);
+            }
+            ProjectileStepOutcome::HitWorld(impact_pos) => {
+                pending_events.push(CombatEventKind::ProjectileImpact {
+                    ability: srv_proj.ability,
+                    position: impact_pos,
+                });
+                commands.entity(proj_entity).despawn();
+            }
+            ProjectileStepOutcome::HitUnit {
+                unit_id,
+                impact_pos,
+            } => {
+                pending_events.push(CombatEventKind::ProjectileImpact {
+                    ability: srv_proj.ability,
+                    position: impact_pos,
+                });
+                if let Some(owner_row) = snapshot_by_id.get(&srv_proj.owner_id).copied() {
+                    mark_unit_in_combat(owner_row.ecs_entity, now_raw, &mut units);
+                }
                 apply_damage(
-                    attacker_id,
-                    target_id,
-                    AUTO_ATTACK_DAMAGE,
-                    None,
+                    srv_proj.owner_id,
+                    unit_id,
+                    srv_proj.damage,
+                    Some(srv_proj.ability),
                     now_raw,
                     &mut snapshot_by_id,
                     &mut units,
                     &mut pending_events,
                 );
+                commands.entity(proj_entity).despawn();
             }
-        } else if attacker.faction == Faction::HostileNpc {
-            let npc_attack = units.get(attacker.ecs_entity).ok().and_then(|u| {
-                let brain = u.11.as_ref()?;
-                match brain.state {
-                    NpcAiState::Chasing(tid) if brain.swing_cooldown_ticks == 0 => Some((
-                        tid,
-                        brain.attack_range,
-                        brain.attack_damage,
-                        brain.attack_interval_ticks,
-                    )),
-                    _ => None,
-                }
-            });
+        }
+    }
 
-            let Some((target_id, range, damage, interval)) = npc_attack else {
-                continue;
-            };
-            let Some(&target) = snapshot_by_id.get(&target_id) else {
-                continue;
-            };
-            if !target.alive() {
-                continue;
-            }
-            if horizontal_distance(attacker.position, target.position) <= range {
-                if let Ok((_, _, _, _, _, _, _, _, _, _, mut srv, Some(mut brain))) =
+    // 6. Start & advance telegraphed hostile NPC attacks (players can sidestep out of red zones!).
+    let npc_ids: Vec<EntityId> = snapshot_by_id
+        .values()
+        .filter(|r| r.faction == Faction::HostileNpc)
+        .map(|r| r.entity_id)
+        .collect();
+
+    for attacker_id in npc_ids {
+        let Some(&attacker) = snapshot_by_id.get(&attacker_id) else {
+            continue;
+        };
+
+        // Read current NPC telegraph + brain state.
+        let npc_info = units.get(attacker.ecs_entity).ok().and_then(|u| {
+            let brain = u.11.as_ref()?;
+            let active_tel = u.8.as_ref().and_then(|t| t.0);
+            Some((
+                active_tel,
+                brain.state,
+                brain.swing_cooldown_ticks,
+                brain.attack_range,
+                brain.attack_damage,
+                brain.attack_interval_ticks,
+                brain.windup_ticks,
+                brain.telegraph_shape,
+            ))
+        });
+
+        let Some((
+            active_tel,
+            ai_state,
+            swing_cd,
+            range,
+            damage,
+            interval,
+            windup_ticks,
+            telegraph_shape,
+        )) = npc_info
+        else {
+            continue;
+        };
+
+        if let Some(mut tel) = active_tel {
+            if !attacker.vitals.alive || matches!(ai_state, NpcAiState::Evading) {
+                if let Ok((_, _, _, _, _, _, _, _, Some(mut tel_comp), _, _, _)) =
                     units.get_mut(attacker.ecs_entity)
                 {
-                    brain.swing_cooldown_ticks = interval;
-                    srv.last_combat_tick = now_raw;
+                    tel_comp.set_if_neq(EnemyTelegraph(None));
                 }
+                continue;
+            }
+
+            tel.elapsed_ticks = tel.elapsed_ticks.saturating_add(1);
+            if tel.elapsed_ticks < tel.total_ticks {
+                if let Ok((_, _, _, _, _, _, _, _, Some(mut tel_comp), _, _, _)) =
+                    units.get_mut(attacker.ecs_entity)
+                {
+                    tel_comp.set_if_neq(EnemyTelegraph(Some(tel)));
+                }
+                continue;
+            }
+
+            // Telegraph filled -> clear telegraph and resolve hits strictly inside its locked shape!
+            if let Ok((_, _, _, _, _, _, _, _, Some(mut tel_comp), _, mut srv, _)) =
+                units.get_mut(attacker.ecs_entity)
+            {
+                tel_comp.set_if_neq(EnemyTelegraph(None));
+                srv.last_combat_tick = now_raw;
+            }
+
+            match tel.shape {
+                TelegraphShape::Cone { range, .. } => {
+                    pending_events.push(CombatEventKind::MeleeCleave {
+                        caster: attacker_id,
+                        origin: tel.origin,
+                        yaw: tel.yaw,
+                        range,
+                    });
+                }
+                TelegraphShape::Circle { radius } => {
+                    pending_events.push(CombatEventKind::GroundAoeBurst {
+                        caster: attacker_id,
+                        ability: AbilityId::ArcaneNova,
+                        center: Vec3::new(tel.origin.x, tel.origin.y - 0.85, tel.origin.z),
+                        radius,
+                        is_heal: false,
+                    });
+                }
+            }
+
+            let hits = resolve_telegraph_hits(&tel, attacker_id, Faction::HostileNpc, &hitboxes);
+            for target_id in hits {
                 apply_damage(
                     attacker_id,
                     target_id,
@@ -589,10 +640,33 @@ pub(crate) fn process_combat_tick(
                     &mut pending_events,
                 );
             }
+        } else if attacker.vitals.alive
+            && swing_cd == 0
+            && let NpcAiState::Chasing(target_id) = ai_state
+            && let Some(&target) = snapshot_by_id.get(&target_id)
+            && target.vitals.alive
+            && horizontal_distance(attacker.position, target.position) <= range
+        {
+            // Lock attack origin & facing yaw and begin telegraphed wind-up!
+            let aim_yaw = yaw_toward(attacker.position, target.position).unwrap_or(attacker.yaw);
+            let active = ActiveTelegraph {
+                shape: telegraph_shape,
+                origin: attacker.position,
+                yaw: aim_yaw,
+                elapsed_ticks: 0,
+                total_ticks: windup_ticks.max(1),
+            };
+            if let Ok((_, _, _, _, _, _, _, _, Some(mut tel_comp), _, mut srv, Some(mut brain))) =
+                units.get_mut(attacker.ecs_entity)
+            {
+                tel_comp.set_if_neq(EnemyTelegraph(Some(active)));
+                brain.swing_cooldown_ticks = interval.saturating_add(windup_ticks);
+                srv.last_combat_tick = now_raw;
+            }
         }
     }
 
-    // 6. Combat timeout, regeneration ticks, and respawns.
+    // 7. Combat timeout, regeneration ticks, and respawns.
     for (
         _,
         net_id,
@@ -601,8 +675,8 @@ pub(crate) fn process_combat_tick(
         mut transform,
         faction,
         mut vitals,
-        mut current_target,
         mut cast_comp,
+        telegraph_comp,
         cooldowns,
         mut server_state,
         npc_brain,
@@ -613,10 +687,12 @@ pub(crate) fn process_combat_tick(
                 && now_raw >= respawn_at
             {
                 server_state.respawn_at_tick = None;
-                let restored = CombatVitals::new_full(vitals.max_hp, vitals.max_mana);
-                vitals.set_if_neq(restored);
-                current_target.set_if_neq(CurrentTarget(None));
+                server_state.buffered_ability = None;
+                vitals.set_if_neq(CombatVitals::new_full(vitals.max_hp, vitals.max_mana));
                 cast_comp.set_if_neq(CastState(None));
+                if let Some(mut tel) = telegraph_comp {
+                    tel.set_if_neq(EnemyTelegraph(None));
+                }
                 if let Some(mut cd) = cooldowns {
                     cd.set_if_neq(CombatCooldowns::default());
                 }
@@ -639,7 +715,6 @@ pub(crate) fn process_combat_tick(
             continue;
         }
 
-        // Drop combat flag after COMBAT_DROP_TICKS of inactivity (unless NPC is actively chasing).
         let npc_chasing = npc_brain
             .as_ref()
             .is_some_and(|b| matches!(b.state, NpcAiState::Chasing(_)));
@@ -655,7 +730,6 @@ pub(crate) fn process_combat_tick(
             vitals.set_if_neq(next_vitals);
         }
 
-        // Periodic HP & Mana regen for players and idle training dummy.
         if faction.0 == Faction::Player
             && (vitals.hp < vitals.max_hp || vitals.mana < vitals.max_mana)
         {
@@ -679,7 +753,7 @@ pub(crate) fn process_combat_tick(
         }
     }
 
-    // 7. Dispatch targeted ActionErrors and broadcast CombatEvents.
+    // 8. Dispatch targeted ActionErrors and broadcast CombatEvents.
     for (link_entity, reason) in pending_errors {
         if let Ok(mut sender) = error_senders.get_mut(link_entity) {
             sender.send::<CombatChannel>(ActionError { reason });
@@ -696,9 +770,66 @@ pub(crate) fn process_combat_tick(
     }
 }
 
-impl UnitRow {
-    fn alive(&self) -> bool {
-        self.vitals.alive
+#[allow(clippy::too_many_arguments)]
+fn trigger_ability_now(
+    commands: &mut Commands,
+    req: UseAbilityRequest,
+    player_id: EntityId,
+    now_raw: u64,
+    hitboxes: &[UnitHitbox],
+    spatial_query: &SpatialQuery,
+    world_filter: &SpatialQueryFilter,
+    snapshot_by_id: &mut HashMap<EntityId, UnitRow>,
+    units: &mut Query<UnitCombatQueryItem<'_>>,
+    pending_events: &mut Vec<CombatEventKind>,
+) {
+    let Some(&caster_row) = snapshot_by_id.get(&player_id) else {
+        return;
+    };
+    let sanitized_aim = req.aim.sanitized(caster_row.position);
+    let spec = req.ability.spec();
+
+    if let Ok((_, _, _, _, _, _, _, mut cast_comp, _, Some(mut cd), _, _)) =
+        units.get_mut(caster_row.ecs_entity)
+    {
+        let mut next_cd = *cd;
+        if spec.triggers_gcd {
+            next_cd.gcd_remaining_ticks = GCD_TICKS;
+        }
+        if spec.is_casted() {
+            let active = ActiveCast {
+                ability: req.ability,
+                aim: sanitized_aim,
+                elapsed_ticks: 0,
+                total_ticks: spec.cast_ticks,
+            };
+            cast_comp.set_if_neq(CastState(Some(active)));
+            if let Some(r) = snapshot_by_id.get_mut(&player_id) {
+                r.cast = Some(active);
+            }
+        } else if spec.cooldown_ticks > 0 {
+            next_cd.ability_remaining_ticks[req.ability.index()] = spec.cooldown_ticks;
+        }
+        cd.set_if_neq(next_cd);
+        if let Some(r) = snapshot_by_id.get_mut(&player_id) {
+            r.cooldowns = next_cd;
+        }
+    }
+
+    if !spec.is_casted() {
+        execute_aimed_ability(
+            commands,
+            req.ability,
+            player_id,
+            sanitized_aim,
+            now_raw,
+            hitboxes,
+            spatial_query,
+            world_filter,
+            snapshot_by_id,
+            units,
+            pending_events,
+        );
     }
 }
 
@@ -717,11 +848,16 @@ fn mark_unit_in_combat(
     }
 }
 
-fn execute_ability_effect(
+#[allow(clippy::too_many_arguments)]
+fn execute_aimed_ability(
+    commands: &mut Commands,
     ability: AbilityId,
     caster_id: EntityId,
-    resolved_target: Option<EntityId>,
+    aim: AimData,
     now_raw: u64,
+    hitboxes: &[UnitHitbox],
+    spatial_query: &SpatialQuery,
+    world_filter: &SpatialQueryFilter,
     snapshot_by_id: &mut HashMap<EntityId, UnitRow>,
     units: &mut Query<UnitCombatQueryItem<'_>>,
     pending_events: &mut Vec<CombatEventKind>,
@@ -731,7 +867,6 @@ fn execute_ability_effect(
         return;
     };
 
-    // Deduct mana on caster.
     if spec.mana_cost > 0
         && let Ok((_, _, _, _, _, _, mut vitals, _, _, _, _, _)) =
             units.get_mut(caster_row.ecs_entity)
@@ -744,90 +879,128 @@ fn execute_ability_effect(
         }
     }
 
-    if spec.is_heal {
-        let Some(target_id) = resolved_target else {
-            return;
-        };
-        let Some(&target_row) = snapshot_by_id.get(&target_id) else {
-            return;
-        };
-        if !target_row.vitals.alive {
-            return;
-        }
-        if let Ok((_, _, _, _, _, _, mut vitals, _, _, _, _, _)) =
-            units.get_mut(target_row.ecs_entity)
-        {
-            let before = vitals.hp;
-            let mut next = *vitals;
-            next.hp = (next.hp + spec.amount).min(next.max_hp);
-            let healed = next.hp.saturating_sub(before);
-            vitals.set_if_neq(next);
-            if let Some(r) = snapshot_by_id.get_mut(&target_id) {
-                r.vitals = next;
-            }
-            pending_events.push(CombatEventKind::AbilityHit {
+    match spec.delivery {
+        AbilityDelivery::MeleeCleave => {
+            pending_events.push(CombatEventKind::MeleeCleave {
                 caster: caster_id,
-                target: target_id,
-                ability,
-                amount: healed.max(1),
-                is_heal: true,
+                origin: caster_row.position,
+                yaw: aim.yaw,
+                range: spec.range,
             });
-        }
-        return;
-    }
-
-    if spec.is_self_aoe() {
-        let targets: Vec<EntityId> = snapshot_by_id
-            .values()
-            .filter(|t| {
-                t.entity_id != caster_id
-                    && t.vitals.alive
-                    && caster_row.faction.is_hostile_to(t.faction)
-                    && horizontal_distance(caster_row.position, t.position) <= spec.aoe_radius
-            })
-            .map(|t| t.entity_id)
-            .collect();
-
-        if !targets.is_empty() {
-            mark_unit_in_combat(caster_row.ecs_entity, now_raw, units);
-        } else {
-            // Still emit an AbilityHit on self with amount 0 so clients render the Arcane Nova ring VFX!
-            pending_events.push(CombatEventKind::AbilityHit {
-                caster: caster_id,
-                target: caster_id,
-                ability,
-                amount: 0,
-                is_heal: false,
-            });
-        }
-
-        for tid in targets {
-            apply_damage(
+            let hits = resolve_melee_cleave_hits(
+                caster_row.position,
+                aim.yaw,
+                spec.range,
+                MELEE_CLEAVE_HALF_ANGLE_RAD,
                 caster_id,
-                tid,
-                spec.amount,
-                Some(ability),
-                now_raw,
-                snapshot_by_id,
-                units,
-                pending_events,
+                caster_row.faction,
+                hitboxes,
             );
+            if !hits.is_empty() {
+                mark_unit_in_combat(caster_row.ecs_entity, now_raw, units);
+            }
+            for target_id in hits {
+                apply_damage(
+                    caster_id,
+                    target_id,
+                    spec.amount,
+                    Some(ability),
+                    now_raw,
+                    snapshot_by_id,
+                    units,
+                    pending_events,
+                );
+            }
         }
-        return;
-    }
-
-    if let Some(target_id) = resolved_target {
-        mark_unit_in_combat(caster_row.ecs_entity, now_raw, units);
-        apply_damage(
-            caster_id,
-            target_id,
-            spec.amount,
-            Some(ability),
-            now_raw,
-            snapshot_by_id,
-            units,
-            pending_events,
-        );
+        AbilityDelivery::Projectile => {
+            let spawn_pos = caster_row.position + Vec3::Y * PROJECTILE_MUZZLE_OFFSET_Y;
+            let velocity = aim.direction * spec.projectile_speed;
+            commands.spawn((
+                ProjectileState {
+                    ability,
+                    owner_id: caster_id,
+                    position: spawn_pos,
+                    velocity,
+                },
+                ServerProjectile {
+                    ability,
+                    owner_id: caster_id,
+                    owner_faction: caster_row.faction,
+                    hit_radius: spec.radius,
+                    damage: spec.amount,
+                    remaining_distance: spec.range,
+                },
+                Transform::from_translation(spawn_pos),
+                Replicate::to_clients(NetworkTarget::All),
+                InterpolationTarget::to_clients(NetworkTarget::All),
+            ));
+        }
+        AbilityDelivery::GroundAoe => {
+            let center = clamp_ground_aim_point(
+                caster_row.position,
+                aim.ground_point,
+                spec.range,
+                spatial_query,
+                world_filter,
+            );
+            pending_events.push(CombatEventKind::GroundAoeBurst {
+                caster: caster_id,
+                ability,
+                center,
+                radius: spec.radius,
+                is_heal: spec.is_heal,
+            });
+            let hits = resolve_ground_aoe_hits(
+                center,
+                spec.radius,
+                spec.is_heal,
+                caster_id,
+                caster_row.faction,
+                hitboxes,
+            );
+            if spec.is_heal {
+                for target_id in hits {
+                    let Some(&target_row) = snapshot_by_id.get(&target_id) else {
+                        continue;
+                    };
+                    if let Ok((_, _, _, _, _, _, mut vitals, _, _, _, _, _)) =
+                        units.get_mut(target_row.ecs_entity)
+                    {
+                        let before = vitals.hp;
+                        let mut next = *vitals;
+                        next.hp = (next.hp + spec.amount).min(next.max_hp);
+                        let healed = next.hp.saturating_sub(before);
+                        vitals.set_if_neq(next);
+                        if let Some(r) = snapshot_by_id.get_mut(&target_id) {
+                            r.vitals = next;
+                        }
+                        pending_events.push(CombatEventKind::AbilityHit {
+                            caster: caster_id,
+                            target: target_id,
+                            ability,
+                            amount: healed.max(1),
+                            is_heal: true,
+                        });
+                    }
+                }
+            } else {
+                if !hits.is_empty() {
+                    mark_unit_in_combat(caster_row.ecs_entity, now_raw, units);
+                }
+                for target_id in hits {
+                    apply_damage(
+                        caster_id,
+                        target_id,
+                        spec.amount,
+                        Some(ability),
+                        now_raw,
+                        snapshot_by_id,
+                        units,
+                        pending_events,
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -858,9 +1031,9 @@ fn apply_damage(
         _,
         faction,
         mut vitals,
-        _,
         mut cast_comp,
-        cooldowns,
+        tel_comp,
+        _,
         mut srv,
         npc_brain,
     )) = units.get_mut(target_row.ecs_entity)
@@ -869,7 +1042,6 @@ fn apply_damage(
         let mut next = *vitals;
         next.in_combat = true;
 
-        // Training dummy stays alive at >= 1 HP so players can practice rotations uninterrupted.
         if faction.0 == Faction::TrainingDummy {
             next.hp = next.hp.saturating_sub(damage).max(1);
         } else {
@@ -884,11 +1056,10 @@ fn apply_damage(
                     NPC_RESPAWN_TICKS
                 };
                 srv.respawn_at_tick = Some(now_raw + u64::from(delay));
+                srv.buffered_ability = None;
                 cast_comp.set_if_neq(CastState(None));
-                if let Some(mut cd) = cooldowns {
-                    let mut next_cd = *cd;
-                    next_cd.auto_attack_active = false;
-                    cd.set_if_neq(next_cd);
+                if let Some(mut tel) = tel_comp {
+                    tel.set_if_neq(EnemyTelegraph(None));
                 }
             }
         }
@@ -918,7 +1089,7 @@ fn apply_damage(
             amount: damage,
             is_heal: false,
         }),
-        None => pending_events.push(CombatEventKind::AutoAttackHit {
+        None => pending_events.push(CombatEventKind::NpcMeleeHit {
             attacker: attacker_id,
             target: target_id,
             amount: damage,

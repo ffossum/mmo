@@ -1,7 +1,7 @@
 use bevy::app::ScheduleRunnerPlugin;
 use bevy::prelude::*;
 use bevy::time::TimeUpdateStrategy;
-use mmo_protocol::{AbilityId, ActiveCast, CastState, EntityId, InputCommand};
+use mmo_protocol::{AbilityId, ActiveCast, AimData, CastState, EntityId, InputCommand};
 use mmo_sim::{
     BACKPEDAL_MULTIPLIER, CAST_MOVE_SPEED_MULTIPLIER, CHARACTER_HALF_HEIGHT, CharacterState,
     DEFAULT_WORLD_SEED, MmoSimPlugin, NetEntityId, PendingInput, RUN_SPEED, SPAWN_RING_SLOTS,
@@ -395,7 +395,7 @@ fn casting_slows_movement_to_backpedal_speed_in_all_directions() {
             .entity_mut(entity)
             .insert(CastState(Some(ActiveCast {
                 ability: AbilityId::Fireball,
-                target_id: Some(EntityId(2)),
+                aim: AimData::default(),
                 elapsed_ticks: 0,
                 total_ticks: 60,
             })));
@@ -416,6 +416,37 @@ fn casting_slows_movement_to_backpedal_speed_in_all_directions() {
         assert!(
             (horiz_speed - expected_speed).abs() < 0.05,
             "casting {label} movement speed should be ~{expected_speed:.2} m/s, got {horiz_speed:.2}"
+        );
+        app.world_mut().despawn(entity);
+    }
+}
+
+#[test]
+fn omni_directional_movement_runs_at_full_speed_while_facing_cursor() {
+    let mut app = build_headless_sim_app(DEFAULT_WORLD_SEED);
+
+    for (label, move_forward, move_right) in [
+        ("forward", 1.0, 0.0),
+        ("backward", -1.0, 0.0),
+        ("strafe", 0.0, 1.0),
+    ] {
+        let start = CharacterState::standing_at(0.0, 0.0, 0.0, 0.0);
+        let entity = spawn_test_character(&mut app, start);
+        let move_inputs = vec![
+            InputCommand {
+                move_forward,
+                move_right,
+                yaw: 0.0,
+                jump: false,
+            };
+            8
+        ];
+        step_fixed_ticks(&mut app, entity, &move_inputs);
+        let after = *app.world().get::<CharacterState>(entity).unwrap();
+        let horiz_speed = Vec2::new(after.velocity.x, after.velocity.z).length();
+        assert!(
+            (horiz_speed - RUN_SPEED).abs() < 0.05,
+            "non-casting {label} movement speed should be full {RUN_SPEED:.2} m/s, got {horiz_speed:.2}"
         );
         app.world_mut().despawn(entity);
     }

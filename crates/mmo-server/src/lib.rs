@@ -11,10 +11,9 @@ use lightyear::prelude::server::*;
 use lightyear::prelude::*;
 use mmo_protocol::{
     CastState, CharacterState, ClientHello, CombatCooldowns, CombatVitals, ControlChannel,
-    CurrentTarget, DEFAULT_SERVER_PORT, DEFAULT_TICK_RATE_HZ, DEV_PRIVATE_KEY, EntityId, Faction,
-    InputCommand, MmoProtocolPlugin, NETCODE_CLIENT_TIMEOUT_SECS, NetEntityId, PROTOCOL_ID,
-    PROTOCOL_VERSION, PlayerAppearance, ServerWelcome, SessionId, UnitFaction, ZoneId,
-    sim_tick_duration,
+    DEFAULT_SERVER_PORT, DEFAULT_TICK_RATE_HZ, DEV_PRIVATE_KEY, EntityId, Faction, InputCommand,
+    MmoProtocolPlugin, NETCODE_CLIENT_TIMEOUT_SECS, NetEntityId, PROTOCOL_ID, PROTOCOL_VERSION,
+    PlayerAppearance, ServerWelcome, SessionId, UnitFaction, ZoneId, sim_tick_duration,
 };
 use mmo_sim::{DEFAULT_WORLD_SEED, MmoSimPlugin, PendingInput, SimSet, WorldTerrainConfig};
 
@@ -225,7 +224,6 @@ fn on_client_connected(
             (
                 UnitFaction(Faction::Player),
                 CombatVitals::player_default(),
-                CurrentTarget::default(),
                 CastState::default(),
                 CombatCooldowns::default(),
                 ServerCombatState::new(initial_state.position, initial_state.yaw),

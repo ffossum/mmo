@@ -7,12 +7,12 @@ use bevy::prelude::*;
 use lightyear::prelude::*;
 
 pub use combat::{
-    ABILITY_COUNT, AUTO_ATTACK_DAMAGE, AUTO_ATTACK_INTERVAL_TICKS, AUTO_ATTACK_RANGE, AbilityId,
-    AbilitySpec, ActionError, ActionErrorKind, ActiveCast, CAST_INTERRUPT_SPEED_THRESHOLD,
-    COMBAT_DROP_TICKS, CancelCastRequest, CastState, CombatChannel, CombatCooldowns, CombatEvent,
-    CombatEventKind, CombatVitals, CurrentTarget, FACING_HALF_ANGLE_RAD, Faction, GCD_TICKS,
-    NPC_RESPAWN_TICKS, PLAYER_RESPAWN_TICKS, SetTargetRequest, TAB_TARGET_MAX_RANGE,
-    ToggleAutoAttackRequest, UnitFaction, UseAbilityRequest,
+    ABILITY_COUNT, AbilityDelivery, AbilityId, AbilitySpec, ActionError, ActionErrorKind,
+    ActiveCast, ActiveTelegraph, AimData, COMBAT_DROP_TICKS, CancelCastRequest, CastState,
+    CombatChannel, CombatCooldowns, CombatEvent, CombatEventKind, CombatVitals, EnemyTelegraph,
+    Faction, GCD_TICKS, INPUT_BUFFER_TICKS, MELEE_CLEAVE_HALF_ANGLE_RAD, NPC_RESPAWN_TICKS,
+    PLAYER_RESPAWN_TICKS, ProjectileState, TelegraphShape, UnitFaction, UpdateCastAimRequest,
+    UseAbilityRequest, lerp_projectile_state,
 };
 
 pub use components::{
@@ -53,11 +53,9 @@ impl Plugin for MmoProtocolPlugin {
         app.register_message::<ServerWelcome>()
             .add_direction(NetworkDirection::ServerToClient);
 
-        app.register_message::<SetTargetRequest>()
-            .add_direction(NetworkDirection::ClientToServer);
         app.register_message::<UseAbilityRequest>()
             .add_direction(NetworkDirection::ClientToServer);
-        app.register_message::<ToggleAutoAttackRequest>()
+        app.register_message::<UpdateCastAimRequest>()
             .add_direction(NetworkDirection::ClientToServer);
         app.register_message::<CancelCastRequest>()
             .add_direction(NetworkDirection::ClientToServer);
@@ -74,9 +72,13 @@ impl Plugin for MmoProtocolPlugin {
         app.component::<PlayerAppearance>().replicate();
         app.component::<UnitFaction>().replicate();
         app.component::<CombatVitals>().replicate();
-        app.component::<CurrentTarget>().replicate();
         app.component::<CastState>().replicate();
+        app.component::<EnemyTelegraph>().replicate();
         app.component::<CombatCooldowns>().replicate();
+        app.component::<ProjectileState>().replicate();
+        app.interpolate_with::<ProjectileState>(InterpolationFns::interpolate(
+            lerp_projectile_state,
+        ));
         app.component::<CharacterState>()
             .replicate()
             .predict()

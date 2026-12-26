@@ -142,22 +142,19 @@ pub fn step_character_with_casting(
     };
     let mut grounded = ground_hit.is_some();
 
-    // 2. Compute camera/facing-relative horizontal wish velocity.
+    // 2. Compute omni-directional horizontal wish velocity (V Rising style: 100% run speed
+    // in all directions while facing cursor; uniformly slowed to 0.65x while casting).
     let yaw_rot = Quat::from_rotation_y(input.yaw);
     let forward = yaw_rot * Vec3::NEG_Z;
     let right = yaw_rot * Vec3::X;
 
-    let wish_horiz = if is_casting {
-        (forward * input.move_forward + right * input.move_right)
-            * (RUN_SPEED * CAST_MOVE_SPEED_MULTIPLIER)
+    let speed_mult = if is_casting {
+        CAST_MOVE_SPEED_MULTIPLIER
     } else {
-        let forward_scaled = if input.move_forward < 0.0 {
-            input.move_forward * BACKPEDAL_MULTIPLIER
-        } else {
-            input.move_forward
-        };
-        (forward * forward_scaled + right * input.move_right) * RUN_SPEED
+        1.0
     };
+    let wish_horiz =
+        (forward * input.move_forward + right * input.move_right) * (RUN_SPEED * speed_mult);
 
     // 3. Apply Classic WoW ground responsiveness vs airborne gravity.
     if grounded {

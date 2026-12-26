@@ -4,28 +4,21 @@ use serde::{Deserialize, Serialize};
 use crate::ids::{EntityId, Tick};
 use crate::messages::DEFAULT_TICK_RATE_HZ;
 
-/// Global Cooldown duration in simulation ticks (`1.5 s` at 30 Hz — Classic WoW standard).
-pub const GCD_TICKS: u16 = (DEFAULT_TICK_RATE_HZ * 3) / 2;
-/// Base melee auto-attack swing interval (`2.0 s` at 30 Hz).
-pub const AUTO_ATTACK_INTERVAL_TICKS: u16 = DEFAULT_TICK_RATE_HZ * 2;
-/// Standard melee reach in meters (capsule-center to capsule-center).
-pub const AUTO_ATTACK_RANGE: f32 = 3.5;
-/// Base player melee auto-attack damage.
-pub const AUTO_ATTACK_DAMAGE: u32 = 12;
+/// Responsive action-combat Global Cooldown (`0.6 s` at 30 Hz).
+pub const GCD_TICKS: u16 = (DEFAULT_TICK_RATE_HZ * 3) / 5;
+/// Server-side spell/ability input buffer window (`200 ms` = `6` ticks at 30 Hz).
+/// Pressing an ability just before GCD, cooldown, or cast completion queues it seamlessly.
+pub const INPUT_BUFFER_TICKS: u16 = 6;
 /// Ticks without combat activity before dropping out of combat (`5.0 s` at 30 Hz).
 pub const COMBAT_DROP_TICKS: u32 = (DEFAULT_TICK_RATE_HZ as u32) * 5;
 /// Player respawn delay after death (`5.0 s` at 30 Hz).
 pub const PLAYER_RESPAWN_TICKS: u32 = (DEFAULT_TICK_RATE_HZ as u32) * 5;
 /// Hostile NPC respawn delay after death (`8.0 s` at 30 Hz).
 pub const NPC_RESPAWN_TICKS: u32 = (DEFAULT_TICK_RATE_HZ as u32) * 8;
-/// Maximum range for Tab-target acquisition in meters.
-pub const TAB_TARGET_MAX_RANGE: f32 = 36.0;
-/// Front hemisphere half-angle required for directional melee & spells (`90°` each side = `180°` arc).
-pub const FACING_HALF_ANGLE_RAD: f32 = std::f32::consts::FRAC_PI_2;
-/// Maximum movement speed (m/s) allowed before a casted spell is interrupted by movement.
-pub const CAST_INTERRUPT_SPEED_THRESHOLD: f32 = 0.25;
+/// Cleave arc half-angle (`55°` each side = `110°` frontal cleave arc).
+pub const MELEE_CLEAVE_HALF_ANGLE_RAD: f32 = 55.0_f32.to_radians();
 
-/// Reliable ordered channel dedicated to combat intents, action errors, and combat events.
+/// Reliable ordered channel dedicated to aimed combat intents, action errors, and combat events.
 pub struct CombatChannel;
 
 /// Faction alignment determining attackability and friendly/hostile UI coloring.
@@ -37,7 +30,7 @@ pub enum Faction {
 }
 
 impl Faction {
-    /// Returns `true` when `self` is allowed to attack `other`.
+    /// Returns `true` when `self` is allowed to damage `other`.
     #[must_use]
     pub const fn is_hostile_to(self, other: Self) -> bool {
         matches!(
@@ -58,14 +51,25 @@ impl Faction {
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Reflect)]
 pub struct UnitFaction(pub Faction);
 
-/// Number of abilities on the experimental Classic WoW action bar.
+/// Number of abilities on the action bar (`1`–`5`, with `LMB` mirroring slot `1` Cleave).
 pub const ABILITY_COUNT: usize = 5;
 
-/// Experimental Classic WoW ability kit covering melee instant, casted nuke, instant ranged,
-/// casted heal, and self-centered AoE.
+/// Delivery shape of an aimed action ability.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Reflect)]
+pub enum AbilityDelivery {
+    /// Instant frontal cone cleave centered on the caster's aim yaw.
+    MeleeCleave,
+    /// Server-authoritative 3D travelling projectile colliding with terrain, walls, and enemies.
+    Projectile,
+    /// Ground-targeted circular area-of-effect centered at the aimed world point.
+    GroundAoe,
+}
+
+/// Mouse-aimed action combat ability kit.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Reflect)]
 #[repr(u8)]
 pub enum AbilityId {
+    #[default]
     Strike = 0,
     Fireball = 1,
     Smite = 2,
@@ -87,122 +91,153 @@ impl AbilityId {
         self as usize
     }
 
-    /// Shared authoritative specification for every ability (used identically by server & client UI).
+    /// Shared authoritative specification for every aimed skillshot.
     #[must_use]
     pub const fn spec(self) -> AbilitySpec {
         match self {
             Self::Strike => AbilitySpec {
                 id: Self::Strike,
-                name: "Strike",
-                hotkey: "1",
+                name: "Cleave",
+                hotkey: "LMB/1",
+                delivery: AbilityDelivery::MeleeCleave,
                 mana_cost: 0,
                 cast_ticks: 0,
-                cooldown_ticks: DEFAULT_TICK_RATE_HZ * 4, // 4.0 s
-                range: AUTO_ATTACK_RANGE,
-                aoe_radius: 0.0,
-                amount: 22,
+                cooldown_ticks: (DEFAULT_TICK_RATE_HZ * 6) / 5, // 1.2 s
+                range: 3.8,
+                radius: 0.0,
+                projectile_speed: 0.0,
+                amount: 24,
                 is_heal: false,
-                requires_facing: true,
-                requires_los: false,
                 triggers_gcd: true,
-                enables_auto_attack: true,
             },
             Self::Fireball => AbilitySpec {
                 id: Self::Fireball,
                 name: "Fireball",
                 hotkey: "2",
+                delivery: AbilityDelivery::Projectile,
                 mana_cost: 20,
-                cast_ticks: DEFAULT_TICK_RATE_HZ * 2, // 2.0 s cast
+                cast_ticks: (DEFAULT_TICK_RATE_HZ * 6) / 5, // 1.2 s cast (moveable at 65%)
                 cooldown_ticks: 0,
-                range: 28.0,
-                aoe_radius: 0.0,
-                amount: 38,
+                range: 32.0,
+                radius: 0.38,
+                projectile_speed: 24.0,
+                amount: 42,
                 is_heal: false,
-                requires_facing: true,
-                requires_los: true,
                 triggers_gcd: true,
-                enables_auto_attack: false,
             },
             Self::Smite => AbilitySpec {
                 id: Self::Smite,
                 name: "Quick Bolt",
                 hotkey: "3",
+                delivery: AbilityDelivery::Projectile,
                 mana_cost: 15,
                 cast_ticks: 0,
-                cooldown_ticks: DEFAULT_TICK_RATE_HZ * 6, // 6.0 s
-                range: 26.0,
-                aoe_radius: 0.0,
-                amount: 18,
+                cooldown_ticks: (DEFAULT_TICK_RATE_HZ * 7) / 2, // 3.5 s
+                range: 30.0,
+                radius: 0.30,
+                projectile_speed: 36.0,
+                amount: 22,
                 is_heal: false,
-                requires_facing: true,
-                requires_los: true,
                 triggers_gcd: true,
-                enables_auto_attack: false,
             },
             Self::LesserHeal => AbilitySpec {
                 id: Self::LesserHeal,
-                name: "Lesser Heal",
+                name: "Heal Ring",
                 hotkey: "4",
+                delivery: AbilityDelivery::GroundAoe,
                 mana_cost: 25,
-                cast_ticks: (DEFAULT_TICK_RATE_HZ * 3) / 2, // 1.5 s cast
-                cooldown_ticks: 0,
-                range: 28.0,
-                aoe_radius: 0.0,
-                amount: 35,
+                cast_ticks: DEFAULT_TICK_RATE_HZ, // 1.0 s cast (moveable at 65%)
+                cooldown_ticks: DEFAULT_TICK_RATE_HZ * 5, // 5.0 s
+                range: 24.0,
+                radius: 4.5,
+                projectile_speed: 0.0,
+                amount: 40,
                 is_heal: true,
-                requires_facing: false,
-                requires_los: true,
                 triggers_gcd: true,
-                enables_auto_attack: false,
             },
             Self::ArcaneNova => AbilitySpec {
                 id: Self::ArcaneNova,
-                name: "Arcane Nova",
+                name: "Arcane Blast",
                 hotkey: "5",
+                delivery: AbilityDelivery::GroundAoe,
                 mana_cost: 25,
                 cast_ticks: 0,
-                cooldown_ticks: DEFAULT_TICK_RATE_HZ * 8, // 8.0 s
-                range: 0.0,
-                aoe_radius: 6.5,
-                amount: 26,
+                cooldown_ticks: (DEFAULT_TICK_RATE_HZ * 13) / 2, // 6.5 s
+                range: 24.0,
+                radius: 5.0,
+                projectile_speed: 0.0,
+                amount: 30,
                 is_heal: false,
-                requires_facing: false,
-                requires_los: false,
                 triggers_gcd: true,
-                enables_auto_attack: false,
             },
         }
     }
 }
 
-/// Static definition of an ability's rules and timings.
+/// Static definition of an aimed ability's rules and timings.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AbilitySpec {
     pub id: AbilityId,
     pub name: &'static str,
     pub hotkey: &'static str,
+    pub delivery: AbilityDelivery,
     pub mana_cost: u32,
     pub cast_ticks: u16,
     pub cooldown_ticks: u16,
+    /// Reach for melee cleave, max travel distance for projectiles, or max placement range for ground AoEs.
     pub range: f32,
-    pub aoe_radius: f32,
+    /// Hit radius for projectiles or blast radius for ground AoEs.
+    pub radius: f32,
+    /// Travel speed in m/s for projectile abilities (`0.0` for non-projectiles).
+    pub projectile_speed: f32,
     pub amount: u32,
     pub is_heal: bool,
-    pub requires_facing: bool,
-    pub requires_los: bool,
     pub triggers_gcd: bool,
-    pub enables_auto_attack: bool,
 }
 
 impl AbilitySpec {
     #[must_use]
-    pub const fn is_self_aoe(&self) -> bool {
-        self.aoe_radius > 0.0
-    }
-
-    #[must_use]
     pub const fn is_casted(&self) -> bool {
         self.cast_ticks > 0
+    }
+}
+
+/// Sanitized client crosshair aim snapshot sent with aimed ability requests.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize, Reflect)]
+pub struct AimData {
+    /// Horizontal aim yaw matching `mmo-sim` (`0` = `-Z`).
+    pub yaw: f32,
+    /// Unit 3D direction from caster chest toward the crosshair aim point.
+    pub direction: Vec3,
+    /// 3D world point under the crosshair (for ground-targeted AoEs).
+    pub ground_point: Vec3,
+}
+
+impl AimData {
+    /// Sanitizes untrusted client floats so server combat math can never encounter NaN/Inf.
+    #[must_use]
+    pub fn sanitized(self, fallback_pos: Vec3) -> Self {
+        let yaw = if self.yaw.is_finite() {
+            self.yaw.rem_euclid(std::f32::consts::TAU)
+        } else {
+            0.0
+        };
+        let fallback_dir = Quat::from_rotation_y(yaw) * Vec3::NEG_Z;
+        let direction = if self.direction.is_finite() && self.direction.length_squared() > 1e-6 {
+            self.direction.normalize()
+        } else {
+            fallback_dir
+        };
+        let ground_point = if self.ground_point.is_finite() {
+            self.ground_point
+        } else {
+            fallback_pos
+        };
+        Self {
+            yaw,
+            direction,
+            ground_point,
+        }
     }
 }
 
@@ -265,17 +300,11 @@ impl Default for CombatVitals {
     }
 }
 
-/// Replicated current target selection (`NetEntityId` of the targeted unit, if any).
-#[derive(
-    Component, Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Reflect,
-)]
-pub struct CurrentTarget(pub Option<EntityId>);
-
 /// Active in-progress spell cast replicated to clients for smooth cast bars (clock-independent).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Reflect)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Reflect)]
 pub struct ActiveCast {
     pub ability: AbilityId,
-    pub target_id: Option<EntityId>,
+    pub aim: AimData,
     pub elapsed_ticks: u16,
     pub total_ticks: u16,
 }
@@ -298,19 +327,50 @@ impl ActiveCast {
 }
 
 /// Replicated cast bar state on any unit (zero mutations when `None`).
-#[derive(
-    Component, Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Reflect,
-)]
+#[derive(Component, Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize, Reflect)]
 pub struct CastState(pub Option<ActiveCast>);
 
-/// Replicated authoritative cooldown & auto-attack state (zero mutations once timers hit 0).
+/// Geometric footprint of a telegraphed enemy attack that players can read and sidestep.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Reflect)]
+pub enum TelegraphShape {
+    /// Frontal cleave cone centered on `origin`, facing `yaw`.
+    Cone { range: f32, half_angle_rad: f32 },
+    /// Ground slam circle centered on `origin`.
+    Circle { radius: f32 },
+}
+
+/// Active wind-up telegraph locked in world space before an enemy attack strikes.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Reflect)]
+pub struct ActiveTelegraph {
+    pub shape: TelegraphShape,
+    pub origin: Vec3,
+    pub yaw: f32,
+    pub elapsed_ticks: u16,
+    pub total_ticks: u16,
+}
+
+impl ActiveTelegraph {
+    #[must_use]
+    pub fn progress(&self) -> f32 {
+        if self.total_ticks == 0 {
+            1.0
+        } else {
+            (f32::from(self.elapsed_ticks) / f32::from(self.total_ticks)).clamp(0.0, 1.0)
+        }
+    }
+}
+
+/// Replicated enemy attack wind-up telegraph (zero mutations when `None`).
+#[derive(Component, Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize, Reflect)]
+pub struct EnemyTelegraph(pub Option<ActiveTelegraph>);
+
+/// Replicated authoritative cooldown state (zero mutations once timers hit 0).
 #[derive(
     Component, Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Reflect,
 )]
 pub struct CombatCooldowns {
     pub gcd_remaining_ticks: u16,
     pub ability_remaining_ticks: [u16; ABILITY_COUNT],
-    pub auto_attack_active: bool,
 }
 
 impl CombatCooldowns {
@@ -340,44 +400,55 @@ impl CombatCooldowns {
     }
 }
 
-/// Client -> Server: request to set or clear the player's authoritative target.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Reflect)]
-pub struct SetTargetRequest {
-    pub target_id: Option<EntityId>,
+/// Server-authoritative 3D skillshot projectile replicated & interpolated smoothly on all clients.
+#[derive(Component, Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize, Reflect)]
+pub struct ProjectileState {
+    pub ability: AbilityId,
+    pub owner_id: EntityId,
+    pub position: Vec3,
+    pub velocity: Vec3,
 }
 
-/// Client -> Server: request to cast/trigger an ability (optionally naming the intended target).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Reflect)]
+/// Linear interpolation function registered with `lightyear` for smooth remote/local projectiles.
+#[must_use]
+pub fn lerp_projectile_state(
+    start: ProjectileState,
+    end: ProjectileState,
+    t: f32,
+) -> ProjectileState {
+    ProjectileState {
+        position: start.position.lerp(end.position, t),
+        velocity: start.velocity.lerp(end.velocity, t),
+        ..end
+    }
+}
+
+/// Client -> Server: request to fire or begin casting an aimed ability.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Reflect)]
 pub struct UseAbilityRequest {
     pub ability: AbilityId,
-    pub target_id: Option<EntityId>,
+    pub aim: AimData,
 }
 
-/// Client -> Server: toggle melee auto-attack on or off.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Reflect)]
-pub struct ToggleAutoAttackRequest {
-    pub enabled: bool,
+/// Client -> Server: live crosshair aim update while casting a spell so players can lead moving
+/// targets or adjust ground AoE placement right up until cast release.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Reflect)]
+pub struct UpdateCastAimRequest {
+    pub aim: AimData,
 }
 
 /// Client -> Server: explicitly cancel any active cast (e.g. pressing Escape).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Reflect)]
 pub struct CancelCastRequest;
 
-/// Server -> Client (requesting player only): reason an ability/action was rejected or interrupted.
+/// Server -> Client (requesting player only): reason an ability/action was rejected or cancelled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Reflect)]
 pub enum ActionErrorKind {
-    NoTarget,
-    InvalidTarget,
-    TargetDead,
     CasterDead,
-    OutOfRange,
-    NotFacing,
-    OutOfLineOfSight,
     NotEnoughMana,
     OnCooldown,
     OnGcd,
     AlreadyCasting,
-    InterruptedByMovement,
     Cancelled,
 }
 
@@ -385,18 +456,11 @@ impl ActionErrorKind {
     #[must_use]
     pub const fn message(self) -> &'static str {
         match self {
-            Self::NoTarget => "You have no target.",
-            Self::InvalidTarget => "Invalid target.",
-            Self::TargetDead => "Your target is dead.",
             Self::CasterDead => "You are dead.",
-            Self::OutOfRange => "Out of range.",
-            Self::NotFacing => "Target needs to be in front of you.",
-            Self::OutOfLineOfSight => "Target not in line of sight.",
             Self::NotEnoughMana => "Not enough mana.",
             Self::OnCooldown => "Ability is not ready yet.",
             Self::OnGcd => "Not ready yet (GCD).",
-            Self::AlreadyCasting => "Another action is in progress.",
-            Self::InterruptedByMovement => "Interrupted!",
+            Self::AlreadyCasting => "Another cast is in progress.",
             Self::Cancelled => "Cast cancelled.",
         }
     }
@@ -407,8 +471,8 @@ pub struct ActionError {
     pub reason: ActionErrorKind,
 }
 
-/// Server -> Client broadcast event describing authoritative combat outcomes for VFX & combat log.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Reflect)]
+/// Server -> Client broadcast event describing authoritative action-combat outcomes for VFX & log.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Reflect)]
 pub enum CombatEventKind {
     AbilityHit {
         caster: EntityId,
@@ -417,10 +481,27 @@ pub enum CombatEventKind {
         amount: u32,
         is_heal: bool,
     },
-    AutoAttackHit {
+    NpcMeleeHit {
         attacker: EntityId,
         target: EntityId,
         amount: u32,
+    },
+    MeleeCleave {
+        caster: EntityId,
+        origin: Vec3,
+        yaw: f32,
+        range: f32,
+    },
+    GroundAoeBurst {
+        caster: EntityId,
+        ability: AbilityId,
+        center: Vec3,
+        radius: f32,
+        is_heal: bool,
+    },
+    ProjectileImpact {
+        ability: AbilityId,
+        position: Vec3,
     },
     CastInterrupted {
         caster: EntityId,
@@ -435,7 +516,7 @@ pub enum CombatEventKind {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Reflect)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Reflect)]
 pub struct CombatEvent {
     pub tick: Tick,
     pub kind: CombatEventKind,

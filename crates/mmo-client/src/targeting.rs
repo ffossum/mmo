@@ -1,252 +1,209 @@
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use mmo_protocol::{
-    ABILITY_COUNT, AbilityId, CastState, CharacterState, CombatCooldowns, CombatVitals,
-    CurrentTarget, EntityId, Faction, NetEntityId, SetTargetRequest, TAB_TARGET_MAX_RANGE,
-    ToggleAutoAttackRequest, UnitFaction, UseAbilityRequest,
+    ABILITY_COUNT, AbilityId, AimData, CHARACTER_HALF_HEIGHT, CastState, CharacterState,
+    CombatVitals, EntityId, NetEntityId, UnitFaction, UpdateCastAimRequest, UseAbilityRequest,
 };
-use mmo_sim::{CHARACTER_HALF_HEIGHT, TabTargetCandidate, select_next_tab_target};
+use mmo_sim::{
+    PROJECTILE_MUZZLE_OFFSET_Y, SpatialQuery, UnitHitbox, clamp_ground_aim_point, forward_from_yaw,
+    raycast_crosshair_aim, world_static_filter, yaw_toward,
+};
 
-use crate::camera::OrbitCamera;
-use crate::characters::CharacterVisual;
+use crate::camera::{CameraControlSet, OrbitCamera};
 use crate::net::{ClientCombatOutbox, CombatInputSet, LocalPlayerEntity};
 
-const CLICK_MAX_DRAG_PX: f32 = 6.0;
-const CLICK_PICK_RADIUS: f32 = 0.72;
-const CLICK_MAX_DISTANCE: f32 = 60.0;
+const CURSOR_RAY_MAX_DIST: f32 = 80.0;
+const ATTACK_FACE_LINGER_SECS: f32 = 0.35;
 
-#[derive(Resource, Debug, Default)]
-struct MouseClickTracker {
-    left_start: Option<Vec2>,
-    right_start: Option<Vec2>,
+/// Live 3D free-cursor aim solution updated every frame by raycasting from the mouse cursor.
+#[derive(Resource, Debug, Default, Clone, Copy)]
+pub struct CrosshairAimState {
+    /// Latest sanitized `AimData` pointing from the character toward the mouse cursor.
+    pub aim: AimData,
+    /// Exact 3D world point under the cursor.
+    pub aim_point: Vec3,
+    /// Ground point clamped to AoE range (`24 m`) for the live ground-aim ring preview.
+    pub clamped_ground_point: Vec3,
+    /// True when the cursor is inside the window and producing a valid world ray.
+    pub has_cursor_aim: bool,
+    /// Alive unit currently hovered by the mouse cursor (visual inspection only — no lock-on).
+    pub hovered_unit: Option<EntityId>,
+    /// Brief facing-linger timer after firing an instant skill out of combat so opening swings/shots
+    /// immediately face the cursor even before `in_combat` activates.
+    pub attack_face_linger_secs: f32,
 }
 
-/// Classic WoW tab-targeting, click-to-target, and action bar (`1`–`5`, `T`, `Esc`) input plugin.
+/// Free-cursor 3D aiming & action-combat input plugin (`LMB` Cleave, `1`–`5` cursor-aimed
+/// skillshots, live aim steering while casting, `Esc` cancels cast).
 pub struct TargetingAndCombatInputPlugin;
 
 impl Plugin for TargetingAndCombatInputPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<MouseClickTracker>().add_systems(
+        app.init_resource::<CrosshairAimState>().add_systems(
             Update,
-            (handle_click_targeting, handle_combat_hotkeys)
+            (update_cursor_aim, handle_action_combat_inputs)
                 .chain()
+                .after(CameraControlSet)
                 .in_set(CombatInputSet),
         );
     }
 }
 
-type UnitSnapshotItem<'a> = (
-    Entity,
+type UnitHitboxQueryItem<'a> = (
     &'a NetEntityId,
     &'a CharacterState,
     &'a UnitFaction,
     &'a CombatVitals,
 );
 
-type LocalPlayerCombatItem<'a> = (
-    &'a NetEntityId,
-    &'a CharacterState,
-    Option<&'a UnitFaction>,
-    Option<&'a CurrentTarget>,
-    Option<&'a CastState>,
-    Option<&'a CombatCooldowns>,
-);
-
 #[allow(clippy::too_many_arguments)]
-fn handle_click_targeting(
-    mouse_buttons: Res<ButtonInput<MouseButton>>,
-    windows: Query<&Window, With<PrimaryWindow>>,
-    cameras: Query<(&Camera, &GlobalTransform), With<OrbitCamera>>,
+fn update_cursor_aim(
+    time: Res<Time>,
+    spatial_query: SpatialQuery,
     local_player: Res<LocalPlayerEntity>,
-    visuals: Query<(&CharacterVisual, &Transform)>,
-    units: Query<(&NetEntityId, &UnitFaction, &CombatVitals)>,
-    mut tracker: ResMut<MouseClickTracker>,
-    mut outbox: ResMut<ClientCombatOutbox>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    cameras: Query<(&Camera, &GlobalTransform, &OrbitCamera)>,
+    units: Query<UnitHitboxQueryItem<'_>>,
+    mut aim_state: ResMut<CrosshairAimState>,
 ) {
+    aim_state.attack_face_linger_secs =
+        (aim_state.attack_face_linger_secs - time.delta_secs()).max(0.0);
+
+    let Ok((camera, cam_tf, orbit_cam)) = cameras.single() else {
+        return;
+    };
+    let (local_id, player_pos) = local_player
+        .0
+        .and_then(|e| units.get(e).ok())
+        .map(|(id, st, _, _)| (Some(id.0), st.position))
+        .unwrap_or((None, Vec3::ZERO));
+
+    // While holding RMB (cursor hidden/locked), aim straight ahead along the camera direction
+    // so character facing and any attacks fired while holding RMB stay aligned.
+    if orbit_cam.rmb_orbiting {
+        let forward = forward_from_yaw(orbit_cam.camera_yaw);
+        let ahead_point = player_pos + forward * 12.0;
+        aim_state.hovered_unit = None;
+        aim_state.aim_point = ahead_point;
+        aim_state.clamped_ground_point = ahead_point;
+        aim_state.aim = AimData {
+            yaw: orbit_cam.camera_yaw,
+            direction: forward,
+            ground_point: ahead_point,
+        }
+        .sanitized(player_pos);
+        return;
+    }
+
     let Ok(window) = windows.single() else {
         return;
     };
-    let cursor_pos = window.cursor_position();
-
-    if mouse_buttons.just_pressed(MouseButton::Left) {
-        tracker.left_start = cursor_pos;
-    }
-    if mouse_buttons.just_pressed(MouseButton::Right) {
-        tracker.right_start = cursor_pos;
-    }
-
-    let left_clicked = if mouse_buttons.just_released(MouseButton::Left) {
-        let start = tracker.left_start.take();
-        match (start, cursor_pos) {
-            (Some(s), Some(e)) if s.distance(e) <= CLICK_MAX_DRAG_PX => Some(e),
-            _ => None,
-        }
-    } else {
-        None
-    };
-
-    let right_clicked = if mouse_buttons.just_released(MouseButton::Right) {
-        let start = tracker.right_start.take();
-        match (start, cursor_pos) {
-            (Some(s), Some(e)) if s.distance(e) <= CLICK_MAX_DRAG_PX => Some(e),
-            _ => None,
-        }
-    } else {
-        None
-    };
-
-    if left_clicked.is_none() && right_clicked.is_none() {
+    let Some(cursor_pos) = window.cursor_position() else {
+        aim_state.has_cursor_aim = false;
+        aim_state.hovered_unit = None;
         return;
-    }
-
-    let Ok((camera, cam_tf)) = cameras.single() else {
+    };
+    let Ok(ray) = camera.viewport_to_world(cam_tf, cursor_pos) else {
+        aim_state.has_cursor_aim = false;
         return;
     };
 
-    let pick_unit_at = |screen_pos: Vec2| -> Option<(EntityId, Faction, bool)> {
-        let ray = camera.viewport_to_world(cam_tf, screen_pos).ok()?;
-        let mut best: Option<(f32, EntityId, Faction, bool)> = None;
+    let hitboxes: Vec<UnitHitbox> = units
+        .iter()
+        .map(|(id, st, faction, vitals)| UnitHitbox {
+            entity_id: id.0,
+            position: st.position,
+            faction: faction.0,
+            alive: vitals.alive,
+        })
+        .collect();
 
-        for (visual, visual_tf) in &visuals {
-            if Some(visual.sim_entity) == local_player.0 {
-                continue;
-            }
-            let Ok((net_id, faction, vitals)) = units.get(visual.sim_entity) else {
-                continue;
-            };
-            if let Some(t) = ray_hits_capsule_approx(ray, visual_tf.translation)
-                && t <= CLICK_MAX_DISTANCE
-                && best.is_none_or(|b| t < b.0)
-            {
-                best = Some((t, net_id.0, faction.0, vitals.alive));
-            }
-        }
-        best.map(|(_, id, faction, alive)| (id, faction, alive))
-    };
+    let world_filter = world_static_filter();
+    let hit = raycast_crosshair_aim(
+        ray.origin,
+        ray.direction,
+        CURSOR_RAY_MAX_DIST,
+        local_id,
+        &hitboxes,
+        &spatial_query,
+        &world_filter,
+    );
 
-    if let Some(pos) = left_clicked {
-        let picked = pick_unit_at(pos).map(|(id, _, _)| id);
-        outbox
-            .target_requests
-            .push(SetTargetRequest { target_id: picked });
-    }
+    let muzzle = player_pos + Vec3::Y * PROJECTILE_MUZZLE_OFFSET_Y;
 
-    if let Some(pos) = right_clicked
-        && let Some((id, faction, alive)) = pick_unit_at(pos)
+    // When aiming at a hovered unit, aim directly at its chest. When aiming at terrain/ground,
+    // elevate the projectile target to chest height above the terrain so skillshots glide cleanly
+    // across flat plazas and hills without diving into the dirt.
+    let projectile_target = if let Some(hovered_id) = hit.hovered_unit
+        && let Some(hovered_hb) = hitboxes.iter().find(|h| h.entity_id == hovered_id)
     {
-        outbox.target_requests.push(SetTargetRequest {
-            target_id: Some(id),
-        });
-        if Faction::Player.is_hostile_to(faction) && alive {
-            outbox
-                .auto_attack_requests
-                .push(ToggleAutoAttackRequest { enabled: true });
-        }
-    }
-}
+        hovered_hb.position + Vec3::Y * PROJECTILE_MUZZLE_OFFSET_Y
+    } else {
+        hit.ground_point + Vec3::Y * (CHARACTER_HALF_HEIGHT + PROJECTILE_MUZZLE_OFFSET_Y)
+    };
 
-fn ray_hits_capsule_approx(ray: Ray3d, center: Vec3) -> Option<f32> {
-    // Check three stacked bounding spheres along the 1.8m capsule for responsive, accurate clicking.
-    let offsets = [
-        Vec3::new(0.0, -CHARACTER_HALF_HEIGHT * 0.45, 0.0),
-        Vec3::ZERO,
-        Vec3::new(0.0, CHARACTER_HALF_HEIGHT * 0.45, 0.0),
-    ];
-    let mut best_t: Option<f32> = None;
-    for offset in offsets {
-        let sphere_center = center + offset;
-        let oc = ray.origin - sphere_center;
-        let b = oc.dot(*ray.direction);
-        let c = oc.length_squared() - CLICK_PICK_RADIUS * CLICK_PICK_RADIUS;
-        let disc = b * b - c;
-        if disc < 0.0 {
-            continue;
-        }
-        let t = -b - disc.sqrt();
-        if t >= 0.0 && best_t.is_none_or(|prev| t < prev) {
-            best_t = Some(t);
-        }
+    let raw_dir = projectile_target - muzzle;
+    let aim_yaw = yaw_toward(player_pos, hit.aim_point).unwrap_or(orbit_cam.character_yaw);
+    let direction = if raw_dir.length_squared() > 1e-4 {
+        raw_dir.normalize()
+    } else {
+        Quat::from_rotation_y(aim_yaw) * Vec3::NEG_Z
+    };
+
+    let clamped_ground = clamp_ground_aim_point(
+        player_pos,
+        hit.ground_point,
+        AbilityId::ArcaneNova.spec().range,
+        &spatial_query,
+        &world_filter,
+    );
+
+    aim_state.has_cursor_aim = true;
+    aim_state.aim_point = hit.aim_point;
+    aim_state.clamped_ground_point = clamped_ground;
+    aim_state.hovered_unit = hit.hovered_unit;
+    aim_state.aim = AimData {
+        yaw: aim_yaw,
+        direction,
+        ground_point: clamped_ground,
     }
-    best_t
+    .sanitized(player_pos);
 }
 
 #[allow(clippy::too_many_arguments)]
-fn handle_combat_hotkeys(
+fn handle_action_combat_inputs(
     keys: Res<ButtonInput<KeyCode>>,
+    mouse_buttons: Res<ButtonInput<MouseButton>>,
     local_player: Res<LocalPlayerEntity>,
-    cameras: Query<&OrbitCamera>,
-    local_query: Query<LocalPlayerCombatItem<'_>>,
-    all_units: Query<UnitSnapshotItem<'_>>,
+    local_casts: Query<&CastState>,
+    mut aim_state: ResMut<CrosshairAimState>,
     mut outbox: ResMut<ClientCombatOutbox>,
 ) {
-    let Some(local_entity) = local_player.0 else {
-        return;
-    };
-    let Ok((local_net_id, local_state, local_faction, current_target, cast_state, cooldowns)) =
-        local_query.get(local_entity)
-    else {
-        return;
-    };
+    let is_casting = local_player
+        .0
+        .and_then(|e| local_casts.get(e).ok())
+        .is_some_and(|c| c.0.is_some());
 
-    let viewer_faction = local_faction.map_or(Faction::Player, |f| f.0);
-    let viewer_yaw = cameras
-        .single()
-        .map(|cam| cam.camera_yaw)
-        .unwrap_or(local_state.yaw);
-    let mut active_target = current_target.and_then(|t| t.0);
-
-    let collect_candidates = || -> Vec<TabTargetCandidate> {
-        all_units
-            .iter()
-            .filter(|(e, _, _, _, _)| *e != local_entity)
-            .map(|(_, net_id, state, faction, vitals)| TabTargetCandidate {
-                entity_id: net_id.0,
-                position: state.position,
-                faction: faction.0,
-                alive: vitals.alive,
-            })
-            .collect()
-    };
-
-    // Escape: cancel active cast first, otherwise clear current target (Classic WoW).
-    if keys.just_pressed(KeyCode::Escape) {
-        if cast_state.is_some_and(|c| c.0.is_some()) {
-            outbox.cancel_cast = true;
-        } else if active_target.is_some() {
-            active_target = None;
-            outbox
-                .target_requests
-                .push(SetTargetRequest { target_id: None });
-        }
+    // Stream updated cursor aim while casting so players can track moving mobs or adjust Heal Ring.
+    if is_casting && aim_state.has_cursor_aim {
+        outbox.cast_aim_update = Some(UpdateCastAimRequest { aim: aim_state.aim });
     }
 
-    // Tab: cycle nearest hostile targets in front cone.
-    if keys.just_pressed(KeyCode::Tab) {
-        let candidates = collect_candidates();
-        if let Some(next_id) = select_next_tab_target(
-            local_state.position,
-            viewer_yaw,
-            viewer_faction,
-            active_target,
-            &candidates,
-            TAB_TARGET_MAX_RANGE,
-        ) {
-            active_target = Some(next_id);
-            outbox.target_requests.push(SetTargetRequest {
-                target_id: Some(next_id),
-            });
-        }
+    // Escape cancels any active spell cast.
+    if keys.just_pressed(KeyCode::Escape) && is_casting {
+        outbox.cancel_cast = true;
     }
 
-    // T: toggle melee auto-attack.
-    if keys.just_pressed(KeyCode::KeyT) {
-        let currently_on = cooldowns.is_some_and(|cd| cd.auto_attack_active);
-        outbox.auto_attack_requests.push(ToggleAutoAttackRequest {
-            enabled: !currently_on,
+    // LMB triggers instant melee Cleave aimed directly toward the cursor.
+    if mouse_buttons.just_pressed(MouseButton::Left) {
+        aim_state.attack_face_linger_secs = ATTACK_FACE_LINGER_SECS;
+        outbox.ability_requests.push(UseAbilityRequest {
+            ability: AbilityId::Strike,
+            aim: aim_state.aim,
         });
     }
 
-    // Action Bar hotkeys 1..=5.
+    // Action bar hotkeys 1..=5 fire cursor-aimed skillshots.
     const HOTKEYS: [(KeyCode, AbilityId); ABILITY_COUNT] = [
         (KeyCode::Digit1, AbilityId::Strike),
         (KeyCode::Digit2, AbilityId::Fireball),
@@ -256,42 +213,12 @@ fn handle_combat_hotkeys(
     ];
 
     for (key, ability) in HOTKEYS {
-        if !keys.just_pressed(key) {
-            continue;
-        }
-        let spec = ability.spec();
-        // Classic WoW QoL: pressing a single-target hostile ability without a living hostile
-        // target automatically acquires the closest front hostile target.
-        if !spec.is_heal && !spec.is_self_aoe() {
-            let has_valid_hostile = active_target.is_some_and(|tid| {
-                all_units.iter().any(|(_, id, _, f, v)| {
-                    id.0 == tid
-                        && id.0 != local_net_id.0
-                        && v.alive
-                        && viewer_faction.is_hostile_to(f.0)
-                })
+        if keys.just_pressed(key) {
+            aim_state.attack_face_linger_secs = ATTACK_FACE_LINGER_SECS;
+            outbox.ability_requests.push(UseAbilityRequest {
+                ability,
+                aim: aim_state.aim,
             });
-            if !has_valid_hostile {
-                let candidates = collect_candidates();
-                if let Some(auto_id) = select_next_tab_target(
-                    local_state.position,
-                    viewer_yaw,
-                    viewer_faction,
-                    None,
-                    &candidates,
-                    TAB_TARGET_MAX_RANGE,
-                ) {
-                    active_target = Some(auto_id);
-                    outbox.target_requests.push(SetTargetRequest {
-                        target_id: Some(auto_id),
-                    });
-                }
-            }
         }
-
-        outbox.ability_requests.push(UseAbilityRequest {
-            ability,
-            target_id: active_target,
-        });
     }
 }
