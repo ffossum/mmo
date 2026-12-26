@@ -69,36 +69,37 @@ Sequential, verifiable engineering phases evolving from a clean Rust/Bevy techni
 
 ---
 
-## [ ] Phase 4: Persistence (`mmo-storage`) & Spatial Interest Management (AOI)
-**Goal:** Add trait-abstracted PostgreSQL persistence (`InMemoryStore` + `PostgresStore`, skipping SQLite per ADR-015) saving/restoring character state across reconnects and restarts, gate development auth keys cleanly, and add spatial interest management (AOI) aligned with `lightyear`/`bevy_replicon` visibility to scale crowded zones without layering (ADR-011, ADR-016).
+## [ ] Phase 4: Core Gameplay Vertical Slice (Single Zone)
+**Goal:** Build and iterate on the core moment-to-moment gameplay loop on a single Zone Server before adding PostgreSQL persistence and AOI—locking in the movement and combat style (e.g., tab-targeting vs. aimed action combat via experimentation) and validating cave/mesh geometry while preserving `CharacterId`, `ZoneId`, and `OwnershipEpoch` boundaries so state remains persistence- and handoff-ready (ADR-016, ADR-017).
 **Dependencies:** Phase 3.
 **High-Level Scope (concrete implementation details investigated in `TASKS.md` when starting the phase):**
-- `crates/mmo-storage`: async repository traits with `OwnershipEpoch` fencing, normalized `accounts` + `characters` schema keyed by `CharacterId`, `InMemoryStore`, `PostgresStore` (`sqlx`), and local dev PostgreSQL setup.
-- Non-blocking persistence integration in `mmo-server` (load on connect, periodic dirty checkpointing, disconnect/shutdown flush without blocking the 30 Hz loop) and gating `DEV_PRIVATE_KEY` behind a dev-only feature/module.
-- Spatial AOI & visible-entity budgeting integrated with `lightyear`/`bevy_replicon` per-client visibility (paired with `set_if_neq` idle suppression).
-- Headless 100+ bot load-test harness benchmarking server tick duration with a mix of moving and idle entities.
+- Evaluate and lock in the core movement/combat feel (including whether `lightyear_avian3d` lag compensation is needed for aimed attacks).
+- Core character stats, health/resources, abilities/cooldowns, and server-authoritative combat resolution keyed by `CharacterId` (in-memory until Phase 5).
+- Basic NPCs (spawning, aggro/combat, leashing, respawns) and minimal in-memory loot/inventory.
+- Geometry pipeline support for caves/overhangs and full static-mesh (`Collider::trimesh`) zone landscapes without requiring a heightmap.
+- Gate `DEV_PRIVATE_KEY` behind an explicit dev-only feature/module so production builds cannot accidentally ship a hardcoded signing key.
+**Definition of Done:**
+- `cargo fmt --all -- --check`
+- `cargo clippy --workspace --all-targets -- -D warnings`
+- `cargo test --workspace` passes automated server-authoritative combat, NPC, inventory, and cave/mesh collision tests.
+- Playable 2-client vertical slice verified on localhost (movement, combat against NPCs, loot/inventory, cave/mesh traversal).
+
+---
+
+## [ ] Phase 5: Persistence (`mmo-storage`), Spatial Interest Management (AOI) & Load Benchmark
+**Goal:** Persist the real Phase 4 gameplay state via trait-abstracted PostgreSQL storage (`InMemoryStore` + `PostgresStore`, skipping SQLite per ADR-015) with `OwnershipEpoch` fencing, and add spatial interest management (AOI) aligned with `lightyear`/`bevy_replicon` visibility across players, NPCs, and combat events—validated by a 100+ bot load harness against the real simulation loop (ADR-011, ADR-016, ADR-017).
+**Dependencies:** Phase 4.
+**High-Level Scope (detailed in `TASKS.md` when Phase 5 starts):**
+- `crates/mmo-storage`: async repository traits with `OwnershipEpoch` fencing, normalized `accounts` + `characters` (+ inventory/state) schema keyed by `CharacterId`, `InMemoryStore`, `PostgresStore` (`sqlx`), and local dev PostgreSQL setup.
+- Non-blocking persistence integration in `mmo-server` (load on connect, periodic dirty checkpointing, disconnect/shutdown flush without blocking the 30 Hz loop).
+- Spatial AOI & visible-entity budgeting integrated with `lightyear`/`bevy_replicon` per-client visibility (working together with `set_if_neq` idle suppression across players, NPCs, and combat events).
+- Headless 100+ bot load-test harness benchmarking server tick duration with a realistic mix of moving, idle, and combat-active entities.
 **Definition of Done:**
 - `cargo fmt --all -- --check`
 - `cargo clippy --workspace --all-targets -- -D warnings`
 - `cargo test -p mmo-storage` passes CRUD + `OwnershipEpoch` stale-write rejection tests against `InMemoryStore` (always) and `PostgresStore` (when `DATABASE_URL` is configured).
-- `cargo test -p mmo-server` passes reconnect persistence and AOI visibility culling tests.
+- `cargo test -p mmo-server` passes reconnect persistence (position, stats, inventory) and AOI visibility culling tests.
 - Load harness runs 100 headless bots on localhost while keeping server p95 tick time `< 16 ms` (under half the 33.3 ms budget).
-
----
-
-## [ ] Phase 5: Core Gameplay Vertical Slice (Single Zone)
-**Goal:** Build and iterate on the core moment-to-moment gameplay loop on a single Zone Server before introducing multi-zone distribution—locking in the movement and combat style (e.g., tab-targeting vs. aimed action combat via experimentation) while preserving `ZoneId` and `OwnershipEpoch` boundaries so state remains handoff-ready (ADR-016).
-**Dependencies:** Phase 4.
-**High-Level Scope (detailed in `TASKS.md` when Phase 5 starts):**
-- Evaluate and finalize the core movement/combat feel (including whether `lightyear_avian3d` lag compensation is needed for aimed attacks).
-- Core character stats, health/resources, abilities/cooldowns, and server-authoritative combat resolution.
-- Basic NPCs (spawning, aggro/combat, leashing, respawns) and minimal loot/inventory persistence through `mmo-storage`.
-- Geometry pipeline support for caves/overhangs and full static-mesh (`Collider::trimesh`) zone landscapes without requiring a heightmap.
-**Definition of Done:**
-- `cargo fmt --all -- --check`
-- `cargo clippy --workspace --all-targets -- -D warnings`
-- `cargo test --workspace` passes automated server-authoritative combat, NPC, and persistence tests.
-- Playable 2-client vertical slice verified on localhost (movement, combat against NPCs, loot/state persistence across reconnect).
 
 ---
 

@@ -112,3 +112,13 @@ Concise log of major architectural decisions and non-obvious constraints so futu
   3. **Account/Character identity:** Model `accounts` + `characters` keyed by `CharacterId` from Phase 4 and gate `DEV_PRIVATE_KEY` behind a dev-only feature/module.
   4. **Zone-local `f32` coordinates & cave/mesh landscapes:** Address all world positions as zone-local `(ZoneId, Vec3)` to preserve sub-millimeter `f32` precision. Support caves, overhangs, bridges, and landscapes modeled either with chunked heightfields + `Collider::trimesh` props **or** purely as static triangle meshes (`Collider::trimesh`) with no heightmap at all.
   5. **Transport & lean backend infra:** Standardize real-time Client ↔ Zone traffic on **`lightyear` Netcode over UDP**; leave out-of-band Auth/Character/Social protocol open (possible options: HTTPS/JSON, gRPC, WebSockets). Limit backend infra to **PostgreSQL + one real-time broker** (candidate options: **Valkey** or **NATS**; exact broker deferred until multi-server phases).
+
+### ADR-017: Build Core Gameplay Vertical Slice (Phase 4) Before Persistence & Spatial AOI (Phase 5)
+- **Date:** 2026-12-25
+- **Status:** Accepted
+- **Decision:** Swap Phase 4 and Phase 5 in `PLAN.md` so **Phase 4** delivers the Core Gameplay Vertical Slice on a single Zone Server (movement/combat style decision, stats/health, abilities, NPCs, in-memory loot/inventory keyed by `CharacterId`, cave/full-mesh `Collider::trimesh` geometry, plus gating `DEV_PRIVATE_KEY`), and **Phase 5** implements `mmo-storage` (`InMemoryStore` + `PostgresStore`), `lightyear`/`bevy_replicon` Spatial AOI, and the 100+ bot load benchmark against the real gameplay loop.
+- **Rationale:**
+  1. Designing the initial PostgreSQL schema (`accounts`, `characters`, stats, inventory) *after* the vertical slice avoids immediate migration churn on placeholder transform-only structs.
+  2. Locking in the combat model (tab-targeting vs. aimed action combat) and NPC/ability entities *before* AOI ensures visibility culling and the 100-bot benchmark measure realistic server workloads rather than empty capsules.
+  3. De-risks game feel and cave/mesh collision geometry earliest, with zero technical dependency on PostgreSQL or AOI.
+- **Constraint:** Phase 4 keeps character state cleanly structured in serializable components keyed by `CharacterId` (not ephemeral Netcode `ClientId`) with `ZoneId` / `OwnershipEpoch` boundaries intact so Phase 5 persistence and Phase 6 handoffs slot in cleanly.

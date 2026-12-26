@@ -48,13 +48,13 @@ Registered identically on server and client via `MmoProtocolPlugin`:
 
 ---
 
-## 4. Spatial Interest Management (AOI) — Phase 4+
+## 4. Spatial Interest Management (AOI) — Phase 5+
 
-Because realms have **no zone layering** (ADR-011), Phase 4 introduces spatial Area-of-Interest (AOI) culling aligned with **`lightyear 0.31` / `bevy_replicon 0.45`'s native capabilities**:
+Because realms have **no zone layering** (ADR-011), Phase 5 introduces spatial Area-of-Interest (AOI) culling aligned with **`lightyear 0.31` / `bevy_replicon 0.45`'s native capabilities** across players, NPCs, and combat events:
 
 - **Primary Mechanism (`ClientVisibility` + Spatial Index):** Maintain a spatial index on the server and toggle per-client entity visibility via `bevy_replicon`'s `ClientVisibility` with enter/exit hysteresis so clients only receive nearby entities (plus a prioritized cap on maximum visible players in extreme crowds, always keeping party/guild/targets visible).
 - **Idle Suppression First:** Combined with `set_if_neq` idle suppression, stationary capital-city crowds already generate near-zero ongoing mutation bandwidth.
-- **Measured Optimization:** Exact cell dimensions, visibility radii, and whether additional per-tier update throttling is needed will be investigated and validated against `lightyear 0.31`'s APIs and the 100+ bot benchmark during Phase 4 rather than over-specified upfront.
+- **Measured Optimization:** Exact cell dimensions, visibility radii, and whether additional per-tier update throttling is needed will be investigated and validated against `lightyear 0.31`'s APIs and the 100+ bot benchmark during Phase 5 rather than over-specified upfront.
 
 ---
 

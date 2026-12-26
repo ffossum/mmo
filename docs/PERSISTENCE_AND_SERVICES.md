@@ -22,8 +22,8 @@ pub trait CharacterRepository: Send + Sync + 'static {
 
 | Phase | Backend Implementation | Purpose |
 | :--- | :--- | :--- |
-| **Phase 1–3 (Core Movement PoC)** | Ephemeral in-memory | Zero external dependencies while validating core physics & networking |
-| **Phase 4+ (Persistence & Gameplay)** | `InMemoryStore` + `PostgresStore` (via `sqlx` PostgreSQL) | `InMemoryStore` powers fast zero-infra tests and quick local runs without `DATABASE_URL`; `PostgresStore` provides real ACID migrations, row-level locking, and multi-process `OwnershipEpoch` fencing from day 1 |
+| **Phase 1–4 (Movement PoC & Gameplay Vertical Slice)** | Ephemeral in-memory (keyed by `CharacterId` in Phase 4) | Zero database/migration friction while iterating on physics, networking, combat, NPCs, and inventory data shapes |
+| **Phase 5+ (Persistence & AOI)** | `InMemoryStore` + `PostgresStore` (via `sqlx` PostgreSQL) | `InMemoryStore` powers fast zero-infra tests and quick local runs without `DATABASE_URL`; `PostgresStore` persists the real Phase 4 character/inventory state with real ACID migrations, row-level locking, and multi-process `OwnershipEpoch` fencing |
 | **Phase 6+ (Multi-Zone & Production Realm)** | `PostgresStore` + **Single Real-Time Broker (TBD: Valkey or NATS)** | Adds ephemeral cluster coordination (sessions, presence, zone registry, border ghost pub/sub) alongside PostgreSQL |
 
 ---
@@ -34,7 +34,7 @@ To keep operations and failure modes lean, production backend infrastructure is 
 
 ### PostgreSQL (ACID Source of Truth)
 Owns all durable state where consistency and anti-duplication matter:
-- **Accounts (`accounts`):** `AccountId` PK, credentials/auth identity, flags/status (introduced cleanly in the initial Phase 4 schema so Auth & Character Select require zero schema rewrites later).
+- **Accounts (`accounts`):** `AccountId` PK, credentials/auth identity, flags/status (introduced cleanly in the initial Phase 5 schema so Auth & Character Select require zero schema rewrites later).
 - **Characters (`characters`):** `CharacterId` PK, `account_id` FK, unique realm `name`, appearance/archetype, last authoritative `zone_id`, zone-local `(pos_x, pos_y, pos_z, yaw)`, `ownership_epoch`, and future stats/progression.
 - **Economy & Inventory (Future):** Bags, items, currency, mail attachments, auction listings—always mutated inside explicit database transactions so crashes or zone transfers can **never** duplicate or delete items.
 

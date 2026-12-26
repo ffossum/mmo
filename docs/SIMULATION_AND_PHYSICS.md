@@ -56,7 +56,7 @@ For the initial tech PoC, both server and client construct the same procedural l
 
 ### PoC Client Visuals & Camera (`mmo-client`)
 - **Characters:** Colored capsule matching the `0.4m` radius / `1.0m` cylinder collider + front facing visor + backpack accent, driven by a dedicated visual rig entity with 30 Hz frame interpolation (`overstep_fraction`) and exponential rollback error decay.
-- **Camera:** Third-person orbit camera with scroll zoom and terrain clearance; exact combat/movement camera feel remains open for experimentation on prototype branches in Phase 5.
+- **Camera:** Third-person orbit camera with scroll zoom and terrain clearance; exact combat/movement camera feel remains open for experimentation on prototype branches in Phase 4.
 
 ---
 
