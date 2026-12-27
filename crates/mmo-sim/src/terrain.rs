@@ -1,7 +1,10 @@
 use avian3d::prelude::*;
 use bevy::prelude::*;
 
-use crate::mesh_collider::{StaticCollisionMesh, spawn_trimesh_collider};
+use crate::mesh_collider::{
+    StaticCollisionMesh, load_glb_collision_mesh, resolve_asset_path, spawn_trimesh_collider,
+    spawn_trimesh_collider_at,
+};
 use crate::movement::GameLayer;
 
 pub const DEFAULT_WORLD_SEED: u64 = 1337;
@@ -13,6 +16,19 @@ pub const SPAWN_RING_RADIUS: f32 = 3.0;
 pub struct StaticObstacle {
     pub center: Vec3,
     pub half_extents: Vec3,
+}
+
+/// Prepared static 3D prop (visual `.glb` + headless `.col.glb`) placed identically in `mmo-sim`
+/// and `mmo-client`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StaticPropPlacement {
+    pub name: &'static str,
+    /// Asset path relative to `assets/` for client visual `.glb`.
+    pub visual_asset: &'static str,
+    /// Asset path relative to `assets/` for shared `mmo-sim` collision `.col.glb`.
+    pub collision_asset: &'static str,
+    pub position: Vec3,
+    pub yaw: f32,
 }
 
 /// Deterministic landscape parameters shared identically between server and client.
@@ -53,7 +69,26 @@ impl WorldTerrainConfig {
             + (z * 0.055 + phase_b).cos() * 2.2
             + ((x + z) * 0.035 + phase_a).sin() * 1.4;
 
-        hills * plaza_blend
+        let mut height = hills * plaza_blend;
+
+        // Smoothly flatten the north entrance approach (x in [-7, 7], z in [-22, -12]) to y = 0.0
+        // and recess the cave interior footprint (x in [-6.5, 6.5], z in [-38, -22]) to y = -0.35
+        // so the procedural heightfield never pokes through the cave's mesh floor.
+        let smoothstep = |edge0: f32, edge1: f32, v: f32| -> f32 {
+            let s = ((v - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+            s * s * (3.0 - 2.0 * s)
+        };
+        let approach_x = 1.0 - smoothstep(6.0, 12.0, x.abs());
+        let approach_z = smoothstep(-44.0, -37.0, z) * (1.0 - smoothstep(-15.0, -10.0, z));
+        let flatten_mask = (approach_x * approach_z).clamp(0.0, 1.0);
+        height *= 1.0 - flatten_mask;
+
+        let interior_x = 1.0 - smoothstep(5.5, 9.0, x.abs());
+        let interior_z = smoothstep(-41.0, -37.0, z) * (1.0 - smoothstep(-21.5, -19.0, z));
+        let recess_mask = (interior_x * interior_z).clamp(0.0, 1.0);
+        height -= 0.35 * recess_mask;
+
+        height
     }
 
     /// Returns the deterministic grid of heights formatted for `avian3d`'s `Collider::heightfield`.
@@ -124,6 +159,18 @@ impl WorldTerrainConfig {
             },
         ]
     }
+
+    /// Prepared static `.glb` / `.col.glb` props placed deterministically in the PoC zone.
+    #[must_use]
+    pub fn static_props(&self) -> Vec<StaticPropPlacement> {
+        vec![StaticPropPlacement {
+            name: "NorthCave",
+            visual_asset: "models/props/cave/cave.glb",
+            collision_asset: "models/props/cave/cave.col.glb",
+            position: Vec3::new(0.0, 0.0, -22.0),
+            yaw: 0.0,
+        }]
+    }
 }
 
 impl Default for WorldTerrainConfig {
@@ -184,6 +231,26 @@ pub fn spawn_world_geometry(
                 CollisionLayers::new(GameLayer::WorldStatic, LayerMask::ALL),
                 Transform::from_translation(obstacle.center),
             ));
+        }
+
+        for prop in config.static_props() {
+            let col_path = resolve_asset_path(prop.collision_asset);
+            let mesh = load_glb_collision_mesh(&col_path).unwrap_or_else(|err| {
+                panic!(
+                    "failed to load collision mesh '{}' for prop '{}' ({}): {err}",
+                    prop.collision_asset,
+                    prop.name,
+                    col_path.display()
+                )
+            });
+            let transform = Transform::from_translation(prop.position)
+                .with_rotation(Quat::from_rotation_y(prop.yaw));
+            spawn_trimesh_collider_at(commands, &mesh, transform).unwrap_or_else(|err| {
+                panic!(
+                    "failed to build trimesh collider for prop '{}': {err}",
+                    prop.name
+                )
+            });
         }
     };
 

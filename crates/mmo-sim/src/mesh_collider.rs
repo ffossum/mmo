@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use avian3d::prelude::*;
 use bevy::prelude::*;
@@ -6,6 +6,38 @@ use gltf::mesh::Mode;
 use thiserror::Error;
 
 use crate::movement::GameLayer;
+
+/// Resolves the workspace/runtime `assets/` directory as an **absolute** path.
+///
+/// Returning an absolute path is critical because Bevy's `FileAssetReader` joins relative
+/// `AssetPlugin::file_path` values onto `CARGO_MANIFEST_DIR` (e.g. `crates/mmo-client`), whereas
+/// `std::fs` resolves them relative to the current working directory. An absolute path guarantees
+/// that `mmo-sim` (`.col.glb`) and `mmo-client` (`.glb`) always read from the exact same root.
+#[must_use]
+pub fn resolve_assets_dir() -> PathBuf {
+    let candidates = [
+        std::env::var_os("MMO_ASSETS_DIR").map(PathBuf::from),
+        std::env::current_dir().ok().map(|dir| dir.join("assets")),
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join("assets"))),
+        Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets")),
+    ];
+
+    for candidate in candidates.into_iter().flatten() {
+        if candidate.is_dir() {
+            return candidate.canonicalize().unwrap_or(candidate);
+        }
+    }
+
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets")
+}
+
+/// Resolves a relative asset path (e.g. `"models/props/cave/cave.col.glb"`) under `assets/`.
+#[must_use]
+pub fn resolve_asset_path(rel_path: impl AsRef<Path>) -> PathBuf {
+    resolve_assets_dir().join(rel_path)
+}
 
 /// Marker component for static triangle-mesh world collision entities loaded from `.col.glb`
 /// assets (caves, overhangs, props, or full heightmap-free landscapes).
@@ -239,12 +271,21 @@ fn append_mesh(
     Ok(())
 }
 
-/// Spawns a static `avian3d::Collider::trimesh` on `GameLayer::WorldStatic` so `step_character`
-/// and skillshot/LoS spatial queries collide against caves, overhangs, and full-mesh landscapes
-/// identically on server and client.
+/// Spawns a static `avian3d::Collider::trimesh` at origin on `GameLayer::WorldStatic`.
 pub fn spawn_trimesh_collider(
     commands: &mut Commands,
     mesh: &StaticCollisionMesh,
+) -> Result<Entity, MeshColliderError> {
+    spawn_trimesh_collider_at(commands, mesh, Transform::default())
+}
+
+/// Spawns a static `avian3d::Collider::trimesh` at `transform` on `GameLayer::WorldStatic` so
+/// `step_character` and skillshot/LoS spatial queries collide against caves, overhangs, and
+/// full-mesh landscapes identically on server and client.
+pub fn spawn_trimesh_collider_at(
+    commands: &mut Commands,
+    mesh: &StaticCollisionMesh,
+    transform: Transform,
 ) -> Result<Entity, MeshColliderError> {
     let collider = mesh.to_collider()?;
     Ok(commands
@@ -253,7 +294,7 @@ pub fn spawn_trimesh_collider(
             RigidBody::Static,
             collider,
             CollisionLayers::new(GameLayer::WorldStatic, LayerMask::ALL),
-            Transform::default(),
+            transform,
         ))
         .id())
 }

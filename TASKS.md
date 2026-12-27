@@ -25,7 +25,7 @@
 ### 4. Cave & Full-Mesh (`Collider::trimesh`) World Geometry (`crates/mmo-sim`, `crates/mmo-client`)
 - [x] Establish Git LFS asset pipeline (`.gitattributes`, `docs/ASSET_PIPELINE.md`, ADR-019) and implement headless `.col.glb` → `avian3d::Collider::trimesh` loader + `WorldGeometrySource` (`ProceduralPoC`, `ProceduralWithMeshes`, `TrimeshOnly`) in `crates/mmo-sim/src/mesh_collider.rs`
 - [x] Add automated `mmo-sim` tests covering GLB node transforms/mirrored winding, heightmap-free cave overhang traversal, ceiling jump blocking, multi-level rooftop walking, projectile ceiling collision, and automatic `assets/**/*.col.glb` validation in `crates/mmo-sim/tests/mesh_collider.rs`
-- [ ] Load a prepared Blender zone `.glb` + `.col.glb` pair in `mmo-client` & `mmo-server` once first zone art asset is exported
+- [x] Load prepared Blender cave `.glb` + `.col.glb` pair (`assets/models/props/cave/`) in `mmo-sim`, `mmo-server` (with Cave Lurker NPC), and `mmo-client` (with automatic `CaveRoof` cutaway & indoor cursor raycasting)
 
 ### 5. Phase 4 Verification
 - [ ] Run `cargo fmt --all -- --check`
@@ -37,6 +37,6 @@
 - None.
 
 ## Last Session Summary
-- Locked in **ADR-018** (high-angled free-cursor action combat & movement) and **ADR-019** (external `.blend` source art, Git LFS prepared `.glb`s via `.gitattributes`, `docs/ASSET_PIPELINE.md`, and pure-Rust headless `gltf` → `avian3d::Collider::trimesh` loader in `mmo-sim`).
-- Implemented `crates/mmo-sim/src/mesh_collider.rs` (`load_glb_collision_mesh`, `parse_glb_collision_mesh`, `WorldGeometrySource::TrimeshOnly`) with automated tests verifying heightmap-free caves, overhangs, rooftop walking, ceiling jump/projectile blocking, and `assets/**/*.col.glb` validation.
-- Remaining Phase 4 work: dev-key gating & `CharacterId` state keying, in-memory loot/inventory, and wiring the first exported Blender zone `.glb` + `.col.glb` into `mmo-client` & `mmo-server`.
+- Integrated the prepared Blender North Cave asset (`assets/models/props/cave/cave.glb` + `cave.col.glb`, tracked via Git LFS) into `mmo-sim` (shared `Collider::trimesh`, canonical absolute `resolve_assets_dir()`, recessed heightfield under chamber), `mmo-client` (`WorldAssetRoot`, warm interior light, automatic `CaveRoof` cutaway, wall-aware projectile targeting), and `mmo-server` (**Cave Lurker** hostile NPC).
+- Added multi-hit ceiling/backface-piercing indoor cursor raycasting, multi-hit walkable floor selection (`clamp_ground_aim_point`), and shared 3D eye-to-eye `has_line_of_sight` checks on NPC aggro, chasing/evading, and telegraphed attacks so aiming stays on the cave floor and Cave Lurker cannot see/attack players on the cave roof.
+- Verified `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, headless `mmo-server` dependency tree, and `cargo test --workspace` (**31/31 passed**); remaining Phase 4 work: dev-key gating, `CharacterId` state keying, and in-memory loot/inventory.

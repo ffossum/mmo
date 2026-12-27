@@ -6,7 +6,7 @@ Authoritative workflow for preparing, versioning, and loading 3D meshes, zone co
 
 ## 1. Repository & Git LFS Policy
 
-- **Source art stays outside this repository:** Raw `.blend` projects, high-poly sculpts, Substance/Photoshop files, and uncompressed textures live in an external art workspace/repo. Keeping them out keeps this code repository fast to clone, diff, and collaborate on.
+- **Source art stays in the companion `mmo-assets` repository (`ffossum/mmo-assets`, cloned at `../mmo-assets`):** Raw `.blend` projects, shared rigs, animations, high-poly sculpts, Substance/Photoshop/Krita files, UI sources, and uncompressed audio masters live together in `mmo-assets` (tracked via Git LFS). Keeping source assets out of this code repository keeps `mmo` fast to clone, diff, and test while keeping cross-linked Blender assets in one coherent source graph. See `../mmo-assets/README.md` and `../mmo-assets/docs/CONVENTIONS.md` for source folder layout and authoring rules.
 - **Prepared runtime assets live in `assets/` via Git LFS:** Game-ready `.glb`, `.ktx2`, `.png`, audio, and font binaries are tracked in [`.gitattributes`](../.gitattributes) with Git LFS so every Git commit is self-contained and reproducible (`git checkout <sha> && cargo run` always has matching code + meshes + colliders).
 - **Text manifests stay in regular Git:** Zone layouts, spawn tables, and metadata (`.ron`, `.toml`) are plain text and never tracked in LFS so changes remain reviewable in standard Git diffs.
 - **One-time contributor setup:**
@@ -29,7 +29,19 @@ assets/
     characters/            # Git LFS: player & NPC visual .glb assets
     props/                 # Git LFS: reusable static props (.glb + optional .col.glb)
   textures/                # Git LFS: shared standalone textures (prefer .ktx2 or embedded in .glb)
+  audio/                   # Git LFS: game-ready .ogg SFX, music, and ambience
 ```
+
+### Source → Runtime Export Mapping (`../mmo-assets` → `assets/`)
+
+| Source (`../mmo-assets/`) | Prepared Runtime Export (`assets/`) | Consumer |
+| :--- | :--- | :--- |
+| `environments/zones/<zone>/` (`Visual` collection) | `zones/<zone>/landscape.glb` | `mmo-client` |
+| `environments/zones/<zone>/` (`Collision` collection) | `zones/<zone>/landscape.col.glb` | `mmo-sim` (server + client) |
+| `characters/humanoid/`, `characters/creatures/<name>/` | `models/characters/<name>.glb` | `mmo-client` |
+| `environments/kits/<kit>/`, `environments/props/<prop>/` | `models/props/<name>.glb` (+ optional `.col.glb`) | `mmo-client` (+ `mmo-sim`) |
+| `shared/textures/`, `vfx/`, `ui/` | `textures/<category>/<name>.ktx2` (or `.png`) | `mmo-client` |
+| `audio/sfx/`, `audio/music/`, `audio/ambience/` | `audio/<category>/<name>.ogg` | `mmo-client` |
 
 ---
 

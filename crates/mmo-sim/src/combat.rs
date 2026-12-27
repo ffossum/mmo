@@ -1,14 +1,44 @@
 use avian3d::prelude::*;
 use bevy::prelude::*;
 use mmo_protocol::{
-    AbilityId, ActionErrorKind, ActiveTelegraph, CHARACTER_CYLINDER_LENGTH, CHARACTER_RADIUS,
-    CombatCooldowns, CombatVitals, EntityId, Faction, TelegraphShape,
+    AbilityId, ActionErrorKind, ActiveTelegraph, CHARACTER_CYLINDER_LENGTH, CHARACTER_HALF_HEIGHT,
+    CHARACTER_RADIUS, CombatCooldowns, CombatVitals, EntityId, Faction, TelegraphShape,
 };
 
 /// Vertical chest offset above capsule center where projectiles launch from.
 pub const PROJECTILE_MUZZLE_OFFSET_Y: f32 = 0.25;
 /// Forward offset in front of capsule center where projectiles spawn.
 pub const PROJECTILE_MUZZLE_FORWARD: f32 = 0.55;
+/// Eye height above capsule center used for 3D line-of-sight checks between units.
+pub const LINE_OF_SIGHT_EYE_OFFSET_Y: f32 = 0.55;
+
+/// Returns `true` if there is an unobstructed 3D line of sight between `from_pos` and `to_pos`
+/// (measured at eye height `pos.y + LINE_OF_SIGHT_EYE_OFFSET_Y`) against static world geometry.
+///
+/// Prevents NPCs and attacks from seeing or engaging through cave roofs, walls, pillars, or hills.
+#[must_use]
+pub fn has_line_of_sight(
+    from_pos: Vec3,
+    to_pos: Vec3,
+    spatial_query: &SpatialQuery,
+    filter: &SpatialQueryFilter,
+) -> bool {
+    let start = from_pos + Vec3::Y * LINE_OF_SIGHT_EYE_OFFSET_Y;
+    let end = to_pos + Vec3::Y * LINE_OF_SIGHT_EYE_OFFSET_Y;
+    let delta = end - start;
+    let dist = delta.length();
+    if dist < 1e-4 {
+        return true;
+    }
+    let Ok(dir) = Dir3::new(delta / dist) else {
+        return true;
+    };
+    // Small endpoint margin so a target standing flush against a wall isn't occluded by that wall.
+    let check_dist = (dist - 0.15).max(0.01);
+    spatial_query
+        .cast_ray(start, dir, check_dist, true, filter)
+        .is_none()
+}
 
 /// Unit horizontal forward direction matching `mmo-sim`'s movement yaw convention (`yaw = 0` -> `-Z`).
 #[must_use]
@@ -134,7 +164,11 @@ pub fn resolve_melee_cleave_hits(
 }
 
 /// Clamps an aimed ground point to `max_range` horizontally from `caster_pos` and snaps its height
-/// onto the static world surface via `SpatialQuery`.
+/// onto the playable static floor surface via multi-hit `SpatialQuery`.
+///
+/// Multi-hit floor selection handles caves, overhangs, and bridges cleanly: among all upward-facing
+/// walkable surfaces (`normal.y >= 0.45`) at `(x, z)`, it picks the highest surface at or below
+/// `raw_point.y + 0.45` so indoor AoEs stay on the cave floor instead of snapping up onto a roof.
 #[must_use]
 pub fn clamp_ground_aim_point(
     caster_pos: Vec3,
@@ -143,6 +177,10 @@ pub fn clamp_ground_aim_point(
     spatial_query: &SpatialQuery,
     filter: &SpatialQueryFilter,
 ) -> Vec3 {
+    const MAX_FLOOR_HITS: usize = 12;
+    const STEP_EPSILON: f32 = 0.03;
+    const WALKABLE_NORMAL_Y: f32 = 0.45;
+
     let horiz = Vec2::new(raw_point.x - caster_pos.x, raw_point.z - caster_pos.z);
     let clamped_horiz = if horiz.length() > max_range && max_range > 0.0 {
         horiz.normalize() * max_range
@@ -152,9 +190,41 @@ pub fn clamp_ground_aim_point(
     let x = caster_pos.x + clamped_horiz.x;
     let z = caster_pos.z + clamped_horiz.y;
 
-    let probe_start = Vec3::new(x, raw_point.y.max(caster_pos.y) + 12.0, z);
-    if let Some(hit) = spatial_query.cast_ray(probe_start, Dir3::NEG_Y, 40.0, true, filter) {
-        Vec3::new(x, probe_start.y - hit.distance, z)
+    let probe_top = caster_pos.y.max(raw_point.y) + 12.0;
+    let probe_bottom = caster_pos.y.min(raw_point.y) - 12.0;
+    let total_span = (probe_top - probe_bottom).max(1.0);
+    let ceiling_cap = raw_point.y + 0.45;
+
+    let mut highest_below_cap: Option<f32> = None;
+    let mut lowest_above_cap: Option<f32> = None;
+    let mut traveled = 0.0_f32;
+
+    for _ in 0..MAX_FLOOR_HITS {
+        let remaining = total_span - traveled;
+        if remaining <= STEP_EPSILON {
+            break;
+        }
+        let origin = Vec3::new(x, probe_top - traveled, z);
+        let Some(hit) = spatial_query.cast_ray(origin, Dir3::NEG_Y, remaining, false, filter)
+        else {
+            break;
+        };
+        let total_dist = traveled + hit.distance;
+        let hit_y = probe_top - total_dist;
+
+        if hit.normal.y >= WALKABLE_NORMAL_Y {
+            if hit_y <= ceiling_cap {
+                highest_below_cap = Some(highest_below_cap.map_or(hit_y, |prev| prev.max(hit_y)));
+            } else {
+                lowest_above_cap = Some(lowest_above_cap.map_or(hit_y, |prev| prev.min(hit_y)));
+            }
+        }
+
+        traveled = total_dist + STEP_EPSILON;
+    }
+
+    if let Some(y) = highest_below_cap.or(lowest_above_cap) {
+        Vec3::new(x, y, z)
     } else {
         Vec3::new(x, raw_point.y, z)
     }
@@ -292,35 +362,60 @@ pub fn step_projectile_segment(
     }
 }
 
-/// Result of casting the player's center-screen crosshair ray into the 3D world.
+/// Result of casting the player's cursor/crosshair ray into the 3D world.
 #[derive(Debug, Clone, Copy)]
 pub struct CrosshairHit {
     /// Exact 3D point for projectile convergence (unit hit, world hit, or far ray endpoint).
     pub aim_point: Vec3,
     /// Ground/world hit point for ground-targeted AoEs.
     pub ground_point: Vec3,
+    /// Surface normal at the static world hit (`Vec3::Y` when no static world surface was hit).
+    pub hit_normal: Vec3,
     /// Unit currently under the crosshair (for reticle color & target info readout).
     pub hovered_unit: Option<EntityId>,
 }
 
-/// Casts a crosshair ray against static world geometry and unit capsules.
+/// Casts a cursor/crosshair ray against static world geometry and unit capsules.
+///
+/// When `indoor_cutaway_y` is `Some(max_y)` (the local player is standing under a cut-away roof
+/// or overhang), the ray pierces through overhead roof shells (`hit_point.y > max_y`), downward-
+/// facing ceilings (`normal.y < -0.25`), and hollow trimesh backfaces (`ray_dir.dot(normal) > 0.0`)
+/// so aiming lands cleanly on the cave floor, interior walls, and enemies at the player's level.
+#[allow(clippy::too_many_arguments)]
 #[must_use]
 pub fn raycast_crosshair_aim(
     ray_origin: Vec3,
     ray_dir: Dir3,
     max_distance: f32,
+    indoor_cutaway_y: Option<f32>,
     local_entity_id: Option<EntityId>,
     targets: &[UnitHitbox],
     spatial_query: &SpatialQuery,
     filter: &SpatialQueryFilter,
 ) -> CrosshairHit {
-    let world_hit = spatial_query.cast_ray(ray_origin, ray_dir, max_distance, true, filter);
-    let world_dist = world_hit.map_or(max_distance, |h| h.distance);
+    let world_hit = cast_world_ray_with_cutaway(
+        ray_origin,
+        ray_dir,
+        max_distance,
+        indoor_cutaway_y,
+        spatial_query,
+        filter,
+    );
+    let (world_dist, hit_normal) = match world_hit {
+        Some((dist, normal)) => (dist, normal),
+        None => (max_distance, Vec3::Y),
+    };
     let ground_point = ray_origin + *ray_dir * world_dist;
 
     let mut best_unit: Option<(f32, EntityId)> = None;
     for t in targets {
         if Some(t.entity_id) == local_entity_id || !t.alive {
+            continue;
+        }
+        // While standing under a cut-away roof, ignore units up on the hidden rooftop above.
+        if let Some(max_y) = indoor_cutaway_y
+            && t.position.y - CHARACTER_HALF_HEIGHT > max_y
+        {
             continue;
         }
         if let Some(dist) = ray_hits_vertical_capsule(
@@ -343,14 +438,59 @@ pub fn raycast_crosshair_aim(
             } else {
                 ray_origin + *ray_dir * u_dist
             },
+            hit_normal,
             hovered_unit: Some(unit_id),
         },
         None => CrosshairHit {
             aim_point: ground_point,
             ground_point,
+            hit_normal,
             hovered_unit: None,
         },
     }
+}
+
+fn cast_world_ray_with_cutaway(
+    ray_origin: Vec3,
+    ray_dir: Dir3,
+    max_distance: f32,
+    indoor_cutaway_y: Option<f32>,
+    spatial_query: &SpatialQuery,
+    filter: &SpatialQueryFilter,
+) -> Option<(f32, Vec3)> {
+    let Some(max_y) = indoor_cutaway_y else {
+        return spatial_query
+            .cast_ray(ray_origin, ray_dir, max_distance, true, filter)
+            .map(|h| (h.distance, h.normal));
+    };
+
+    const MAX_PIERCE_HITS: usize = 16;
+    const STEP_EPSILON: f32 = 0.03;
+
+    let mut traveled = 0.0_f32;
+    for _ in 0..MAX_PIERCE_HITS {
+        let remaining = max_distance - traveled;
+        if remaining <= STEP_EPSILON {
+            break;
+        }
+        let origin = ray_origin + *ray_dir * traveled;
+        let hit = spatial_query.cast_ray(origin, ray_dir, remaining, false, filter)?;
+
+        let total_dist = traveled + hit.distance;
+        let hit_point = ray_origin + *ray_dir * total_dist;
+
+        let is_above_cutaway = hit_point.y > max_y;
+        let is_backface = ray_dir.dot(hit.normal) > 0.0;
+        let is_ceiling = hit.normal.y < -0.25;
+
+        if !is_above_cutaway && !is_backface && !is_ceiling {
+            return Some((total_dist, hit.normal));
+        }
+
+        traveled = total_dist + STEP_EPSILON;
+    }
+
+    None
 }
 
 /// Exact analytical ray-vs-vertical-capsule test (cylinder segment + end spheres) on `[0, max_dist]`.

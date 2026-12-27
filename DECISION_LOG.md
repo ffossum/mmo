@@ -138,7 +138,7 @@ Concise log of major architectural decisions and non-obvious constraints so futu
 - **Date:** 2026-12-27
 - **Status:** Accepted
 - **Decision:**
-  1. Keep raw source art files (`.blend`, sculpts, PSDs) outside this repository; commit prepared runtime assets in `assets/` tracked via **Git LFS** (`.gitattributes` for `.glb`, `.ktx2`, `.png`, audio, fonts) while keeping zone manifests (`.ron`/`.toml`) as plain Git text.
+  1. Keep raw source art and audio files (`.blend`, rigs, animations, sculpts, PSDs/KRAs, raw `.wav` masters) in the dedicated companion repository **`ffossum/mmo-assets`** (`../mmo-assets`, tracked via Git LFS); commit prepared runtime assets in `assets/` tracked via **Git LFS** (`.gitattributes` for `.glb`, `.ktx2`, `.png`, audio, fonts) while keeping zone manifests (`.ron`/`.toml`) as plain Git text.
   2. Separate visual meshes (`<name>.glb`, loaded by `mmo-client` via Bevy's `Gltf` loader) from simplified geometry-only collision meshes (`<name>.col.glb`, loaded identically by `mmo-sim` on both `mmo-server` and `mmo-client`).
   3. Add the pure-Rust `gltf` crate (`default-features = false`, `features = ["utils"]`) to `mmo-sim` to parse `.col.glb` node hierarchies and triangle meshes directly into `avian3d::Collider::trimesh` with **zero** `bevy_render`/`bevy_winit` dependencies.
 - **Rationale:** Preserves reproducible builds (matching code + meshes + colliders in every commit), avoids raw-art git bloat, avoids physics snagging on high-poly visual geometry, keeps `mmo-server` strictly headless and lean, and unlocks caves, overhangs, and 100% static-mesh landscapes (ADR-016).

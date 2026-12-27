@@ -87,16 +87,23 @@ fn main() {
         config.display_name
     );
 
+    let assets_dir = mmo_sim::resolve_assets_dir().to_string_lossy().into_owned();
+
     App::new()
         .add_plugins((
-            DefaultPlugins.set(WindowPlugin {
-                primary_window: Some(Window {
-                    title: window_title,
-                    resolution: (1280, 720).into(),
+            DefaultPlugins
+                .set(WindowPlugin {
+                    primary_window: Some(Window {
+                        title: window_title,
+                        resolution: (1280, 720).into(),
+                        ..default()
+                    }),
+                    ..default()
+                })
+                .set(AssetPlugin {
+                    file_path: assets_dir,
                     ..default()
                 }),
-                ..default()
-            }),
             MmoClientNetPlugin { config },
             WorldRenderPlugin,
             CharacterVisualsPlugin,

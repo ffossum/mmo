@@ -10,15 +10,17 @@ use mmo_protocol::{CastState, Tick, sim_tick_duration};
 
 pub use avian3d::prelude::{SpatialQuery, SpatialQueryFilter};
 pub use combat::{
-    CrosshairHit, PROJECTILE_MUZZLE_FORWARD, PROJECTILE_MUZZLE_OFFSET_Y, ProjectileStepOutcome,
-    UnitHitbox, clamp_ground_aim_point, forward_from_yaw, horizontal_distance, is_facing_target,
+    CrosshairHit, LINE_OF_SIGHT_EYE_OFFSET_Y, PROJECTILE_MUZZLE_FORWARD,
+    PROJECTILE_MUZZLE_OFFSET_Y, ProjectileStepOutcome, UnitHitbox, clamp_ground_aim_point,
+    forward_from_yaw, has_line_of_sight, horizontal_distance, is_facing_target,
     raycast_crosshair_aim, resolve_ground_aoe_hits, resolve_melee_cleave_hits,
     resolve_telegraph_hits, step_projectile_segment, validate_ability_start,
     validate_cast_completion, yaw_toward,
 };
 pub use mesh_collider::{
     MeshColliderError, StaticCollisionMesh, WorldStaticMesh, load_glb_collision_mesh,
-    parse_glb_collision_mesh, spawn_trimesh_collider,
+    parse_glb_collision_mesh, resolve_asset_path, resolve_assets_dir, spawn_trimesh_collider,
+    spawn_trimesh_collider_at,
 };
 
 pub use movement::{
@@ -29,8 +31,8 @@ pub use movement::{
     world_static_filter,
 };
 pub use terrain::{
-    DEFAULT_WORLD_SEED, SPAWN_RING_RADIUS, SPAWN_RING_SLOTS, StaticObstacle, WorldGeometrySource,
-    WorldObstacle, WorldTerrain, WorldTerrainConfig, spawn_world_geometry,
+    DEFAULT_WORLD_SEED, SPAWN_RING_RADIUS, SPAWN_RING_SLOTS, StaticObstacle, StaticPropPlacement,
+    WorldGeometrySource, WorldObstacle, WorldTerrain, WorldTerrainConfig, spawn_world_geometry,
 };
 
 /// Ordered simulation stages in `FixedUpdate` shared by `mmo-server`, `mmo-client`, and `lightyear`.

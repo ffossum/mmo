@@ -8,3 +8,6 @@
 .DS_Store
 .idea/
 .vscode/
+*.blend1
+*.blend2
+*.blend@

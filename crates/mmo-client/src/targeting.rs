@@ -11,6 +11,7 @@ use mmo_sim::{
 
 use crate::camera::{CameraControlSet, OrbitCamera};
 use crate::net::{ClientCombatOutbox, CombatInputSet, LocalPlayerEntity};
+use crate::world::PlayerUnderRoof;
 
 const CURSOR_RAY_MAX_DIST: f32 = 80.0;
 const ATTACK_FACE_LINGER_SECS: f32 = 0.35;
@@ -61,6 +62,7 @@ fn update_cursor_aim(
     time: Res<Time>,
     spatial_query: SpatialQuery,
     local_player: Res<LocalPlayerEntity>,
+    under_roof: Res<PlayerUnderRoof>,
     windows: Query<&Window, With<PrimaryWindow>>,
     cameras: Query<(&Camera, &GlobalTransform, &OrbitCamera)>,
     units: Query<UnitHitboxQueryItem<'_>>,
@@ -118,28 +120,51 @@ fn update_cursor_aim(
         })
         .collect();
 
+    // When the player is inside a cave (under a hidden roof), pierce through overhead roof shells,
+    // downward-facing ceilings, and hollow wall backfaces above player head height so cursor aiming
+    // lands cleanly on the cave floor, interior walls, and enemies at the player's level.
+    let indoor_cutaway_y = under_roof
+        .0
+        .map(|ceiling_y| (player_pos.y + 1.1).min(ceiling_y - 0.15));
+
     let world_filter = world_static_filter();
     let hit = raycast_crosshair_aim(
         ray.origin,
         ray.direction,
         CURSOR_RAY_MAX_DIST,
+        indoor_cutaway_y,
         local_id,
         &hitboxes,
         &spatial_query,
         &world_filter,
     );
 
+    let clamped_ground = clamp_ground_aim_point(
+        player_pos,
+        hit.ground_point,
+        AbilityId::ArcaneNova.spec().range,
+        &spatial_query,
+        &world_filter,
+    );
+
     let muzzle = player_pos + Vec3::Y * PROJECTILE_MUZZLE_OFFSET_Y;
 
-    // When aiming at a hovered unit, aim directly at its chest. When aiming at terrain/ground,
+    // When aiming at a hovered unit, aim directly at its chest. When aiming at walkable ground,
     // elevate the projectile target to chest height above the terrain so skillshots glide cleanly
-    // across flat plazas and hills without diving into the dirt.
+    // across flat plazas and hills. When aiming at a vertical wall, stay at chest height above the
+    // clamped floor instead of shooting upward into the ceiling/sky.
     let projectile_target = if let Some(hovered_id) = hit.hovered_unit
         && let Some(hovered_hb) = hitboxes.iter().find(|h| h.entity_id == hovered_id)
     {
         hovered_hb.position + Vec3::Y * PROJECTILE_MUZZLE_OFFSET_Y
-    } else {
+    } else if hit.hit_normal.y >= 0.45 {
         hit.ground_point + Vec3::Y * (CHARACTER_HALF_HEIGHT + PROJECTILE_MUZZLE_OFFSET_Y)
+    } else {
+        Vec3::new(
+            hit.aim_point.x,
+            clamped_ground.y + CHARACTER_HALF_HEIGHT + PROJECTILE_MUZZLE_OFFSET_Y,
+            hit.aim_point.z,
+        )
     };
 
     let raw_dir = projectile_target - muzzle;
@@ -149,14 +174,6 @@ fn update_cursor_aim(
     } else {
         Quat::from_rotation_y(aim_yaw) * Vec3::NEG_Z
     };
-
-    let clamped_ground = clamp_ground_aim_point(
-        player_pos,
-        hit.ground_point,
-        AbilityId::ArcaneNova.spec().range,
-        &spatial_query,
-        &world_filter,
-    );
 
     aim_state.has_cursor_aim = true;
     aim_state.aim_point = hit.aim_point;

@@ -13,7 +13,7 @@ use mmo_protocol::{
 };
 use mmo_sim::{
     PROJECTILE_MUZZLE_OFFSET_Y, ProjectileStepOutcome, SIM_DT, SimTick, SpatialQuery,
-    SpatialQueryFilter, UnitHitbox, clamp_ground_aim_point, horizontal_distance,
+    SpatialQueryFilter, UnitHitbox, clamp_ground_aim_point, has_line_of_sight, horizontal_distance,
     resolve_ground_aoe_hits, resolve_melee_cleave_hits, resolve_telegraph_hits,
     step_projectile_segment, validate_ability_start, validate_cast_completion, world_static_filter,
     yaw_toward,
@@ -629,6 +629,12 @@ pub(crate) fn process_combat_tick(
 
             let hits = resolve_telegraph_hits(&tel, attacker_id, Faction::HostileNpc, &hitboxes);
             for target_id in hits {
+                let target_has_los = snapshot_by_id.get(&target_id).is_some_and(|t| {
+                    has_line_of_sight(tel.origin, t.position, &spatial_query, &world_filter)
+                });
+                if !target_has_los {
+                    continue;
+                }
                 apply_damage(
                     attacker_id,
                     target_id,
@@ -646,6 +652,13 @@ pub(crate) fn process_combat_tick(
             && let Some(&target) = snapshot_by_id.get(&target_id)
             && target.vitals.alive
             && horizontal_distance(attacker.position, target.position) <= range
+            && (attacker.position.y - target.position.y).abs() <= 2.2
+            && has_line_of_sight(
+                attacker.position,
+                target.position,
+                &spatial_query,
+                &world_filter,
+            )
         {
             // Lock attack origin & facing yaw and begin telegraphed wind-up!
             let aim_yaw = yaw_toward(attacker.position, target.position).unwrap_or(attacker.yaw);
@@ -699,6 +712,7 @@ pub(crate) fn process_combat_tick(
                 if let Some(mut brain) = npc_brain {
                     brain.state = NpcAiState::Idle;
                     brain.swing_cooldown_ticks = 0;
+                    brain.los_lost_ticks = 0;
                 }
                 let respawn_state = CharacterState {
                     position: server_state.spawn_position,

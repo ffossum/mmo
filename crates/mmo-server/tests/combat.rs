@@ -4,15 +4,17 @@ use std::time::{Duration, Instant};
 use bevy::app::ScheduleRunnerPlugin;
 use bevy::prelude::*;
 use bevy::state::app::StatesPlugin;
+use bevy::time::TimeUpdateStrategy;
 use lightyear::prelude::client::input::InputSystems;
 use lightyear::prelude::client::*;
 use lightyear::prelude::input::native::{ActionState, InputMarker};
 use lightyear::prelude::*;
 use mmo_protocol::{
     AbilityId, ActionError, AimData, CastState, CharacterState, ClientHello, CombatChannel,
-    CombatEvent, CombatEventKind, CombatVitals, ControlChannel, DEV_PRIVATE_KEY, EntityId, Faction,
-    InputCommand, MmoProtocolPlugin, NetEntityId, PROTOCOL_ID, PROTOCOL_VERSION, ServerWelcome,
-    UnitFaction, UpdateCastAimRequest, UseAbilityRequest, sim_tick_duration,
+    CombatEvent, CombatEventKind, CombatVitals, ControlChannel, DEV_PRIVATE_KEY, EnemyTelegraph,
+    EntityId, Faction, InputCommand, MmoProtocolPlugin, NetEntityId, PROTOCOL_ID, PROTOCOL_VERSION,
+    PlayerAppearance, ServerWelcome, UnitFaction, UpdateCastAimRequest, UseAbilityRequest,
+    sim_tick_duration,
 };
 use mmo_server::{MmoServerConfig, MmoServerPlugin, ServerBoundAddr};
 use mmo_sim::{
@@ -399,5 +401,77 @@ fn aimed_skillshots_hit_when_aimed_miss_when_wide_and_steer_during_cast() {
         hp_before_buffer - hp_after_buffer,
         AbilityId::Smite.spec().amount,
         "buffered Quick Bolt must fire immediately when GCD ends and hit Training Dummy"
+    );
+}
+
+#[test]
+fn cave_lurker_ignores_player_on_cave_roof_and_aggros_inside_cave() {
+    let mut server = App::new();
+    server.add_plugins((
+        MinimalPlugins.set(ScheduleRunnerPlugin::run_once()),
+        MmoServerPlugin {
+            config: MmoServerConfig {
+                bind_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                world_seed: DEFAULT_WORLD_SEED,
+                ..Default::default()
+            },
+        },
+    ));
+    let fixed_step = server.world().resource::<Time<Fixed>>().timestep();
+    server.insert_resource(TimeUpdateStrategy::ManualDuration(fixed_step));
+    server.finish();
+    server.cleanup();
+    server.update();
+    server.update();
+
+    // Spawn a test player directly ON TOP of the North Cave roof above Cave Lurker (0, 0.15, -30).
+    let roof_state = CharacterState::standing_at(0.0, 5.6, -30.0, 0.0);
+    let player_entity = server
+        .world_mut()
+        .spawn((
+            NetEntityId(EntityId(999)),
+            UnitFaction(Faction::Player),
+            CombatVitals::player_default(),
+            roof_state,
+            PendingInput::default(),
+            Transform::from_translation(roof_state.position),
+        ))
+        .id();
+
+    for _ in 0..45 {
+        server.update();
+    }
+
+    let cave_lurker_status = |world: &mut World| -> (bool, bool) {
+        let mut q = world.query::<(&PlayerAppearance, &CombatVitals, &EnemyTelegraph)>();
+        let (_, vitals, tel) = q
+            .iter(world)
+            .find(|(app, _, _)| app.display_name == "Cave Lurker")
+            .expect("Cave Lurker spawned");
+        (vitals.in_combat, tel.0.is_some())
+    };
+
+    let (in_combat_on_roof, telegraph_on_roof) = cave_lurker_status(server.world_mut());
+    assert!(
+        !in_combat_on_roof && !telegraph_on_roof,
+        "Cave Lurker must NOT see, aggro, or attack a player walking on top of the cave roof"
+    );
+
+    // Now place the player INSIDE the cave chamber within Cave Lurker's sight & aggro radius.
+    let inside_state = CharacterState::standing_at(0.0, 0.15, -26.0, 0.0);
+    {
+        let mut ent = server.world_mut().entity_mut(player_entity);
+        *ent.get_mut::<CharacterState>().unwrap() = inside_state;
+        ent.get_mut::<Transform>().unwrap().translation = inside_state.position;
+    }
+
+    for _ in 0..10 {
+        server.update();
+    }
+
+    let (in_combat_inside, _) = cave_lurker_status(server.world_mut());
+    assert!(
+        in_combat_inside,
+        "Cave Lurker should aggro when a player walks into the cave chamber with clear LoS"
     );
 }
