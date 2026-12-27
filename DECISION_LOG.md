@@ -133,3 +133,13 @@ Concise log of major architectural decisions and non-obvious constraints so futu
   4. **Enemy Telegraphs & World-Space Feedback:** Hostile NPCs wind up dodgeable ground telegraphs (`EnemyTelegraph`: frontal cones and ground-slam circles) while planted in place; clients render filling ground telegraphs, floating HP bars, and popping combat numbers.
 - **Note on Lag Compensation:** Localhost/LAN skillshots run cleanly without lag compensation; `lightyear_avian3d`'s `LagCompensationPlugin` remains an available follow-up once real internet-RTT testing begins.
 - **Constraint:** Keep universal movement/combat mechanics separate from future class-specific kits (melee combos, dodge rolls, active blocks). Always drain `lightyear 0.31` `MessageReceiver<M>` buffers in `Update` using separate per-type queries (lazy receiver attachment + `Last` schedule clearing).
+
+### ADR-019: Asset Pipeline — External Source Files, Git LFS Prepared `.glb`s & Headless `.col.glb` Trimesh Loading
+- **Date:** 2026-12-27
+- **Status:** Accepted
+- **Decision:**
+  1. Keep raw source art files (`.blend`, sculpts, PSDs) outside this repository; commit prepared runtime assets in `assets/` tracked via **Git LFS** (`.gitattributes` for `.glb`, `.ktx2`, `.png`, audio, fonts) while keeping zone manifests (`.ron`/`.toml`) as plain Git text.
+  2. Separate visual meshes (`<name>.glb`, loaded by `mmo-client` via Bevy's `Gltf` loader) from simplified geometry-only collision meshes (`<name>.col.glb`, loaded identically by `mmo-sim` on both `mmo-server` and `mmo-client`).
+  3. Add the pure-Rust `gltf` crate (`default-features = false`, `features = ["utils"]`) to `mmo-sim` to parse `.col.glb` node hierarchies and triangle meshes directly into `avian3d::Collider::trimesh` with **zero** `bevy_render`/`bevy_winit` dependencies.
+- **Rationale:** Preserves reproducible builds (matching code + meshes + colliders in every commit), avoids raw-art git bloat, avoids physics snagging on high-poly visual geometry, keeps `mmo-server` strictly headless and lean, and unlocks caves, overhangs, and 100% static-mesh landscapes (ADR-016).
+- **Reference:** [docs/ASSET_PIPELINE.md](./docs/ASSET_PIPELINE.md).

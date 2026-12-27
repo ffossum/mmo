@@ -5553,7 +5553,9 @@ version = "0.1.0"
 dependencies = [
  "avian3d",
  "bevy",
+ "gltf",
  "mmo-protocol",
+ "thiserror 2.0.24",
 ]
 
 [[package]]

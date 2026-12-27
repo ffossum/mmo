@@ -1,4 +1,5 @@
 pub mod combat;
+pub mod mesh_collider;
 pub mod movement;
 pub mod terrain;
 
@@ -15,6 +16,10 @@ pub use combat::{
     resolve_telegraph_hits, step_projectile_segment, validate_ability_start,
     validate_cast_completion, yaw_toward,
 };
+pub use mesh_collider::{
+    MeshColliderError, StaticCollisionMesh, WorldStaticMesh, load_glb_collision_mesh,
+    parse_glb_collision_mesh, spawn_trimesh_collider,
+};
 
 pub use movement::{
     BACKPEDAL_MULTIPLIER, CAST_MOVE_SPEED_MULTIPLIER, CHARACTER_CYLINDER_LENGTH,
@@ -24,8 +29,8 @@ pub use movement::{
     world_static_filter,
 };
 pub use terrain::{
-    DEFAULT_WORLD_SEED, SPAWN_RING_RADIUS, SPAWN_RING_SLOTS, StaticObstacle, WorldObstacle,
-    WorldTerrain, WorldTerrainConfig, spawn_world_geometry,
+    DEFAULT_WORLD_SEED, SPAWN_RING_RADIUS, SPAWN_RING_SLOTS, StaticObstacle, WorldGeometrySource,
+    WorldObstacle, WorldTerrain, WorldTerrainConfig, spawn_world_geometry,
 };
 
 /// Ordered simulation stages in `FixedUpdate` shared by `mmo-server`, `mmo-client`, and `lightyear`.

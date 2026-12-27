@@ -7,6 +7,7 @@ Single source of truth for building, testing, and collaborating on this **Rust +
 - `docs/NETWORK_PROTOCOL.md` — `lightyear 0.31` transport, shared protocol, dynamic priority AOI, zone handoff
 - `docs/SIMULATION_AND_PHYSICS.md` — Shared `mmo-sim`, minimal `avian3d` spatial queries, CSP/rollback, interpolation
 - `docs/PERSISTENCE_AND_SERVICES.md` — `mmo-storage` traits, `InMemoryStore` + PostgreSQL, fencing tokens
+- `docs/ASSET_PIPELINE.md` — External source art, Git LFS prepared `.glb`s, headless `.col.glb` trimesh loading (ADR-019)
 - `docs/sim-scheduling-options/README.md` — `MmoSimPlugin` scheduling options (Accepted: Option A `SimSet`, ADR-013)
 - `PLAN.md` — Sequential roadmap with exact "Definition of Done" commands per phase
 - `TASKS.md` — Active checklist, blockers, and handoff notes for the **current phase only**

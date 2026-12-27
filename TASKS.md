@@ -23,8 +23,9 @@
 - [ ] Add automated loot/inventory and NPC aggro/leash integration tests
 
 ### 4. Cave & Full-Mesh (`Collider::trimesh`) World Geometry (`crates/mmo-sim`, `crates/mmo-client`)
-- [ ] Support static triangle-mesh (`Collider::trimesh`) zone geometry (caves/overhangs and/or heightmap-free mesh landscapes) shared identically between `mmo-sim` and `mmo-client`
-- [ ] Add automated `mmo-sim` collision/traversal tests for cave ceilings/overhangs and static-mesh surfaces
+- [x] Establish Git LFS asset pipeline (`.gitattributes`, `docs/ASSET_PIPELINE.md`, ADR-019) and implement headless `.col.glb` → `avian3d::Collider::trimesh` loader + `WorldGeometrySource` (`ProceduralPoC`, `ProceduralWithMeshes`, `TrimeshOnly`) in `crates/mmo-sim/src/mesh_collider.rs`
+- [x] Add automated `mmo-sim` tests covering GLB node transforms/mirrored winding, heightmap-free cave overhang traversal, ceiling jump blocking, multi-level rooftop walking, projectile ceiling collision, and automatic `assets/**/*.col.glb` validation in `crates/mmo-sim/tests/mesh_collider.rs`
+- [ ] Load a prepared Blender zone `.glb` + `.col.glb` pair in `mmo-client` & `mmo-server` once first zone art asset is exported
 
 ### 5. Phase 4 Verification
 - [ ] Run `cargo fmt --all -- --check`
@@ -36,6 +37,6 @@
 - None.
 
 ## Last Session Summary
-- Prototyped both Classic WoW tab-targeting and crosshair/free-cursor action combat, locked in the **high-angled free-cursor action combat & movement model (ADR-018)**, fast-forward merged into `main` (`afcab95`), and deleted the temporary `exp/*` branches.
-- Implemented server-authoritative aimed skillshots (cleave cone, swept 3D projectiles, ground AoEs with live mid-cast steering), `200 ms` server-side input buffering, omni-directional `WASD` + `0.65x` cast movement slow, combat-aware cursor/camera/movement facing, RMB cursor-lock camera orbit, dodgeable enemy cone/circle telegraphs, and world-space floating HP bars & damage numbers.
-- Verified cleanly on `main`: `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), headless `mmo-server`, and **24/24** workspace tests passing. Remaining Phase 4 work: dev-key gating & `CharacterId` state keying, in-memory loot/inventory, and `Collider::trimesh` cave/mesh geometry.
+- Locked in **ADR-018** (high-angled free-cursor action combat & movement) and **ADR-019** (external `.blend` source art, Git LFS prepared `.glb`s via `.gitattributes`, `docs/ASSET_PIPELINE.md`, and pure-Rust headless `gltf` → `avian3d::Collider::trimesh` loader in `mmo-sim`).
+- Implemented `crates/mmo-sim/src/mesh_collider.rs` (`load_glb_collision_mesh`, `parse_glb_collision_mesh`, `WorldGeometrySource::TrimeshOnly`) with automated tests verifying heightmap-free caves, overhangs, rooftop walking, ceiling jump/projectile blocking, and `assets/**/*.col.glb` validation.
+- Remaining Phase 4 work: dev-key gating & `CharacterId` state keying, in-memory loot/inventory, and wiring the first exported Blender zone `.glb` + `.col.glb` into `mmo-client` & `mmo-server`.

@@ -1,6 +1,7 @@
 use avian3d::prelude::*;
 use bevy::prelude::*;
 
+use crate::mesh_collider::{StaticCollisionMesh, spawn_trimesh_collider};
 use crate::movement::GameLayer;
 
 pub const DEFAULT_WORLD_SEED: u64 = 1337;
@@ -131,36 +132,75 @@ impl Default for WorldTerrainConfig {
     }
 }
 
+/// Configures what static world collision geometry `MmoSimPlugin` spawns at startup.
+///
+/// Defaults to the procedural PoC heightfield + obstacles when not inserted, while allowing any
+/// zone to add `.col.glb` caves/props or run **100% pure static triangle meshes** with no
+/// heightfield at all (ADR-016, ADR-019).
+#[derive(Resource, Debug, Default, Clone)]
+pub enum WorldGeometrySource {
+    /// Procedural PoC heightfield + static cuboid obstacles (default).
+    #[default]
+    ProceduralPoC,
+    /// Procedural PoC heightfield/obstacles plus additional `.col.glb` static meshes (caves/props).
+    ProceduralWithMeshes(Vec<StaticCollisionMesh>),
+    /// Pure static triangle-mesh landscape(s) loaded from `.col.glb` — zero heightfield.
+    TrimeshOnly(Vec<StaticCollisionMesh>),
+}
+
 #[derive(Component, Debug, Default)]
 pub struct WorldTerrain;
 
 #[derive(Component, Debug, Default)]
 pub struct WorldObstacle;
 
-pub fn spawn_world_geometry(mut commands: Commands, config: Res<WorldTerrainConfig>) {
-    let heights = config.build_height_grid();
-    let scale = Vec3::new(config.size_x, 1.0, config.size_z);
-    let terrain_collider = Collider::heightfield(heights, scale);
+pub fn spawn_world_geometry(
+    mut commands: Commands,
+    config: Res<WorldTerrainConfig>,
+    source: Option<Res<WorldGeometrySource>>,
+) {
+    let spawn_procedural = |commands: &mut Commands| {
+        let heights = config.build_height_grid();
+        let scale = Vec3::new(config.size_x, 1.0, config.size_z);
+        let terrain_collider = Collider::heightfield(heights, scale);
 
-    commands.spawn((
-        WorldTerrain,
-        RigidBody::Static,
-        terrain_collider,
-        CollisionLayers::new(GameLayer::WorldStatic, LayerMask::ALL),
-        Transform::default(),
-    ));
-
-    for obstacle in config.static_obstacles() {
         commands.spawn((
-            WorldObstacle,
+            WorldTerrain,
             RigidBody::Static,
-            Collider::cuboid(
-                obstacle.half_extents.x * 2.0,
-                obstacle.half_extents.y * 2.0,
-                obstacle.half_extents.z * 2.0,
-            ),
+            terrain_collider,
             CollisionLayers::new(GameLayer::WorldStatic, LayerMask::ALL),
-            Transform::from_translation(obstacle.center),
+            Transform::default(),
         ));
+
+        for obstacle in config.static_obstacles() {
+            commands.spawn((
+                WorldObstacle,
+                RigidBody::Static,
+                Collider::cuboid(
+                    obstacle.half_extents.x * 2.0,
+                    obstacle.half_extents.y * 2.0,
+                    obstacle.half_extents.z * 2.0,
+                ),
+                CollisionLayers::new(GameLayer::WorldStatic, LayerMask::ALL),
+                Transform::from_translation(obstacle.center),
+            ));
+        }
+    };
+
+    match source.as_deref() {
+        None | Some(WorldGeometrySource::ProceduralPoC) => spawn_procedural(&mut commands),
+        Some(WorldGeometrySource::ProceduralWithMeshes(meshes)) => {
+            spawn_procedural(&mut commands);
+            for mesh in meshes {
+                spawn_trimesh_collider(&mut commands, mesh)
+                    .expect("valid static collision mesh in ProceduralWithMeshes");
+            }
+        }
+        Some(WorldGeometrySource::TrimeshOnly(meshes)) => {
+            for mesh in meshes {
+                spawn_trimesh_collider(&mut commands, mesh)
+                    .expect("valid static collision mesh in TrimeshOnly");
+            }
+        }
     }
 }
