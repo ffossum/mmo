@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["dev-auth"]
+# Enables hardcoded localhost Netcode key fallback; pass `--no-default-features` for production.
+dev-auth = ["mmo-protocol/dev-auth"]
+
 [dependencies]
 bevy = { workspace = true, default-features = false, features = [
     "std",
@@ -21,6 +26,8 @@ lightyear = { workspace = true, default-features = false, features = [
 ] }
 mmo-protocol = { workspace = true, features = ["server"] }
 mmo-sim.workspace = true
+serde.workspace = true
+thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
@@ -36,4 +43,4 @@ lightyear = { workspace = true, default-features = false, features = [
     "netcode",
     "udp",
 ] }
-mmo-protocol = { workspace = true, features = ["client", "server"] }
+mmo-protocol = { workspace = true, features = ["client", "server", "dev-auth"] }

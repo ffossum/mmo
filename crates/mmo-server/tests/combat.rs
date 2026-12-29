@@ -9,16 +9,20 @@ use lightyear::prelude::client::input::InputSystems;
 use lightyear::prelude::client::*;
 use lightyear::prelude::input::native::{ActionState, InputMarker};
 use lightyear::prelude::*;
+use mmo_protocol::dev_auth::DEV_PRIVATE_KEY;
 use mmo_protocol::{
-    AbilityId, ActionError, AimData, CastState, CharacterState, ClientHello, CombatChannel,
-    CombatEvent, CombatEventKind, CombatVitals, ControlChannel, DEV_PRIVATE_KEY, EnemyTelegraph,
-    EntityId, Faction, InputCommand, MmoProtocolPlugin, NetEntityId, PROTOCOL_ID, PROTOCOL_VERSION,
-    PlayerAppearance, ServerWelcome, UnitFaction, UpdateCastAimRequest, UseAbilityRequest,
-    sim_tick_duration,
+    AbilityId, ActionError, AimData, CastState, CharacterId, CharacterState, ClientHello,
+    CombatChannel, CombatEvent, CombatEventKind, CombatVitals, ControlChannel, EnemyTelegraph,
+    EntityId, Faction, InputCommand, MmoProtocolPlugin, NPC_RESPAWN_TICKS, NetEntityId,
+    OwnershipEpoch, PROTOCOL_ID, PROTOCOL_VERSION, PlayerAppearance, ServerWelcome, UnitFaction,
+    UpdateCastAimRequest, UseAbilityRequest, sim_tick_duration,
 };
+use mmo_server::combat::ServerCombatState;
+use mmo_server::npcs::{NpcAiState, NpcBrain};
 use mmo_server::{MmoServerConfig, MmoServerPlugin, ServerBoundAddr};
 use mmo_sim::{
-    DEFAULT_WORLD_SEED, MmoSimPlugin, PROJECTILE_MUZZLE_OFFSET_Y, PendingInput, SimSet, yaw_toward,
+    DEFAULT_WORLD_SEED, MmoSimPlugin, PROJECTILE_MUZZLE_OFFSET_Y, PendingInput, SimSet, SimTick,
+    WorldTerrainConfig, horizontal_distance, yaw_toward,
 };
 
 #[derive(Resource, Default)]
@@ -473,5 +477,263 @@ fn cave_lurker_ignores_player_on_cave_roof_and_aggros_inside_cave() {
     assert!(
         in_combat_inside,
         "Cave Lurker should aggro when a player walks into the cave chamber with clear LoS"
+    );
+}
+
+#[test]
+fn npc_leashes_evades_to_full_hp_and_respawns_after_death() {
+    let mut server = App::new();
+    server.add_plugins((
+        MinimalPlugins.set(ScheduleRunnerPlugin::run_once()),
+        MmoServerPlugin {
+            config: MmoServerConfig {
+                bind_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                world_seed: DEFAULT_WORLD_SEED,
+                ..Default::default()
+            },
+        },
+    ));
+    let fixed_step = server.world().resource::<Time<Fixed>>().timestep();
+    server.insert_resource(TimeUpdateStrategy::ManualDuration(fixed_step));
+    server.finish();
+    server.cleanup();
+    server.update();
+    server.update();
+
+    let terrain = server.world().resource::<WorldTerrainConfig>().clone();
+
+    // Locate Kobold Scout (home at x=15, z=-10, aggro=9m, leash=26m).
+    let (kobold_entity, kobold_home) = {
+        let world = server.world_mut();
+        let mut q = world.query::<(Entity, &PlayerAppearance, &NpcBrain)>();
+        q.iter(world)
+            .find(|(_, app, _)| app.display_name == "Kobold Scout")
+            .map(|(e, _, brain)| (e, brain.home_position))
+            .expect("Kobold Scout spawned")
+    };
+
+    // Spawn player nearby within Kobold Scout's aggro radius & clear LoS.
+    let start_y = terrain.sample_height(kobold_home.x, kobold_home.z + 5.0);
+    let player_start =
+        CharacterState::standing_at(kobold_home.x, start_y, kobold_home.z + 5.0, 0.0);
+    let player_entity = server
+        .world_mut()
+        .spawn((
+            NetEntityId(EntityId(888)),
+            UnitFaction(Faction::Player),
+            CombatVitals::player_default(),
+            player_start,
+            PendingInput::default(),
+            Transform::from_translation(player_start.position),
+        ))
+        .id();
+
+    for _ in 0..5 {
+        server.update();
+    }
+    assert!(
+        matches!(
+            server.world().get::<NpcBrain>(kobold_entity).unwrap().state,
+            NpcAiState::Chasing(EntityId(888))
+        ),
+        "Kobold Scout should aggro on nearby player"
+    );
+
+    // Wound Kobold Scout and kite it past its 26m leash radius (+Z direction).
+    server
+        .world_mut()
+        .get_mut::<CombatVitals>(kobold_entity)
+        .unwrap()
+        .hp = 35;
+
+    let mut evaded = false;
+    for step in 0..240 {
+        let kobold_pos = server
+            .world()
+            .get::<CharacterState>(kobold_entity)
+            .unwrap()
+            .position;
+        // Keep player 5m ahead of Kobold along +Z so Kobold keeps chasing past 26m leash.
+        let target_z = kobold_pos.z + 5.0;
+        let target_y = terrain.sample_height(kobold_home.x, target_z);
+        let next_player = CharacterState::standing_at(kobold_home.x, target_y, target_z, 0.0);
+        {
+            let mut ent = server.world_mut().entity_mut(player_entity);
+            *ent.get_mut::<CharacterState>().unwrap() = next_player;
+            ent.get_mut::<Transform>().unwrap().translation = next_player.position;
+        }
+        server.update();
+
+        let brain = server.world().get::<NpcBrain>(kobold_entity).unwrap();
+        if matches!(brain.state, NpcAiState::Evading) {
+            let vitals = server.world().get::<CombatVitals>(kobold_entity).unwrap();
+            assert_eq!(
+                vitals.hp, vitals.max_hp,
+                "evading NPC must reset to full HP immediately"
+            );
+            assert!(
+                !vitals.in_combat,
+                "evading NPC must drop combat immediately"
+            );
+            evaded = true;
+            break;
+        }
+        assert!(step < 239, "Kobold Scout never triggered leash evade");
+    }
+    assert!(evaded);
+
+    // Move player far away so Kobold returns home cleanly and settles back to Idle.
+    let far_y = terrain.sample_height(-40.0, 40.0);
+    let far_player = CharacterState::standing_at(-40.0, far_y, 40.0, 0.0);
+    {
+        let mut ent = server.world_mut().entity_mut(player_entity);
+        *ent.get_mut::<CharacterState>().unwrap() = far_player;
+        ent.get_mut::<Transform>().unwrap().translation = far_player.position;
+    }
+    for _ in 0..240 {
+        server.update();
+        if matches!(
+            server.world().get::<NpcBrain>(kobold_entity).unwrap().state,
+            NpcAiState::Idle
+        ) {
+            break;
+        }
+    }
+    let returned_pos = server
+        .world()
+        .get::<CharacterState>(kobold_entity)
+        .unwrap()
+        .position;
+    assert_eq!(
+        server.world().get::<NpcBrain>(kobold_entity).unwrap().state,
+        NpcAiState::Idle,
+        "evading NPC must return to Idle at home"
+    );
+    assert!(
+        horizontal_distance(returned_pos, kobold_home) < 1.2,
+        "returned NPC should be back near home (dist={})",
+        horizontal_distance(returned_pos, kobold_home)
+    );
+
+    // Simulate NPC death & schedule respawn, then step NPC_RESPAWN_TICKS to verify full respawn.
+    let now_tick = server.world().resource::<SimTick>().0.raw();
+    {
+        let mut ent = server.world_mut().entity_mut(kobold_entity);
+        let mut vitals = ent.get_mut::<CombatVitals>().unwrap();
+        vitals.hp = 0;
+        vitals.alive = false;
+        vitals.in_combat = false;
+        ent.get_mut::<ServerCombatState>().unwrap().respawn_at_tick =
+            Some(now_tick + u64::from(NPC_RESPAWN_TICKS));
+    }
+
+    for _ in 0..(NPC_RESPAWN_TICKS + 4) {
+        server.update();
+    }
+
+    let respawned_vitals = *server.world().get::<CombatVitals>(kobold_entity).unwrap();
+    let respawned_state = *server.world().get::<CharacterState>(kobold_entity).unwrap();
+    assert!(respawned_vitals.alive, "dead NPC must respawn after timer");
+    assert_eq!(
+        respawned_vitals.hp, respawned_vitals.max_hp,
+        "respawned NPC must return at full HP"
+    );
+    assert!(
+        horizontal_distance(respawned_state.position, kobold_home) < 0.5,
+        "respawned NPC should appear at its home spawn position"
+    );
+}
+
+#[test]
+fn reconnecting_client_restores_character_state_by_character_id_with_bumped_epoch() {
+    let (mut server, addr) = build_server();
+    let client_id = 777_u64;
+
+    // 1. First connection: connect, move away from spawn, verify CharacterId(777) & epoch#1.
+    let mut client1 = build_client(addr, client_id, "Thrall");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let welcome1 = loop {
+        server.update();
+        client1.update();
+        if let Some(w) = client1.world().resource::<TestWelcome>().0.clone()
+            && client1.world().resource::<TestLocalPlayer>().0.is_some()
+        {
+            break w;
+        }
+        assert!(Instant::now() < deadline, "client1 failed to connect");
+        std::thread::sleep(Duration::from_millis(8));
+    };
+    assert_eq!(welcome1.character_id, CharacterId::new(client_id));
+    assert_eq!(welcome1.ownership_epoch, OwnershipEpoch::new(1));
+
+    let initial_pos = {
+        let local = client1.world().resource::<TestLocalPlayer>().0.unwrap();
+        client1
+            .world()
+            .get::<CharacterState>(local)
+            .unwrap()
+            .position
+    };
+
+    // Walk forward (-Z) for ~0.9 seconds so saved position moves clearly away from spawn.
+    client1.world_mut().resource_mut::<TestDesiredInput>().0 = InputCommand {
+        move_forward: 1.0,
+        yaw: 0.0,
+        ..Default::default()
+    };
+    step_pair(&mut server, &mut client1, Duration::from_millis(900));
+    client1.world_mut().resource_mut::<TestDesiredInput>().0 = InputCommand::default();
+    step_pair(&mut server, &mut client1, Duration::from_millis(200));
+
+    let saved_pos = {
+        let local = client1.world().resource::<TestLocalPlayer>().0.unwrap();
+        client1
+            .world()
+            .get::<CharacterState>(local)
+            .unwrap()
+            .position
+    };
+    assert!(
+        horizontal_distance(initial_pos, saved_pos) > 2.0,
+        "client1 should have moved away from spawn before disconnecting"
+    );
+
+    // Cleanly disconnect client1.
+    {
+        let world = client1.world_mut();
+        let mut q = world.query_filtered::<Entity, With<TestClientEndpoint>>();
+        let conn_entity = q.single(world).unwrap();
+        world.trigger(Disconnect {
+            entity: conn_entity,
+        });
+    }
+    step_pair(&mut server, &mut client1, Duration::from_millis(300));
+    drop(client1);
+
+    // 2. Second connection with the same stable client_id -> CharacterId(777) & epoch#2 at saved_pos!
+    let mut client2 = build_client(addr, client_id, "Thrall");
+    let deadline2 = Instant::now() + Duration::from_secs(5);
+    let (welcome2, restored_pos) = loop {
+        server.update();
+        client2.update();
+        if let Some(w) = client2.world().resource::<TestWelcome>().0.clone()
+            && let Some(local) = client2.world().resource::<TestLocalPlayer>().0
+            && let Some(st) = client2.world().get::<CharacterState>(local)
+        {
+            break (w, st.position);
+        }
+        assert!(Instant::now() < deadline2, "client2 failed to reconnect");
+        std::thread::sleep(Duration::from_millis(8));
+    };
+
+    assert_eq!(welcome2.character_id, CharacterId::new(client_id));
+    assert_eq!(
+        welcome2.ownership_epoch,
+        OwnershipEpoch::new(2),
+        "reconnecting must increment OwnershipEpoch to fence stale sessions"
+    );
+    assert!(
+        horizontal_distance(restored_pos, saved_pos) < 0.75,
+        "reconnected character should restore saved position {saved_pos:?}, got {restored_pos:?}"
     );
 }

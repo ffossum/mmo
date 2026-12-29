@@ -5543,6 +5543,8 @@ dependencies = [
  "lightyear",
  "mmo-protocol",
  "mmo-sim",
+ "serde",
+ "thiserror 2.0.24",
  "tracing",
  "tracing-subscriber",
 ]

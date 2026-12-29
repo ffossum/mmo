@@ -1,3 +1,4 @@
+pub mod character_state;
 pub mod combat;
 pub mod npcs;
 
@@ -10,13 +11,16 @@ use lightyear::prelude::input::native::ActionState;
 use lightyear::prelude::server::*;
 use lightyear::prelude::*;
 use mmo_protocol::{
-    CastState, CharacterState, ClientHello, CombatCooldowns, CombatVitals, ControlChannel,
-    DEFAULT_SERVER_PORT, DEFAULT_TICK_RATE_HZ, DEV_PRIVATE_KEY, EntityId, Faction, InputCommand,
+    CastState, CharacterId, CharacterState, ClientHello, CombatCooldowns, CombatVitals,
+    ControlChannel, DEFAULT_SERVER_PORT, DEFAULT_TICK_RATE_HZ, EntityId, Faction, InputCommand,
     MmoProtocolPlugin, NETCODE_CLIENT_TIMEOUT_SECS, NetEntityId, PROTOCOL_ID, PROTOCOL_VERSION,
     PlayerAppearance, ServerWelcome, SessionId, UnitFaction, ZoneId, sim_tick_duration,
 };
 use mmo_sim::{DEFAULT_WORLD_SEED, MmoSimPlugin, PendingInput, SimSet, WorldTerrainConfig};
 
+use crate::character_state::{
+    ActiveCharacterIdentity, InMemoryCharacterRegistry, sync_active_character_snapshots,
+};
 use crate::combat::{
     IncomingCombatCommands, ServerCombatState, drain_client_combat_messages, process_combat_tick,
 };
@@ -35,17 +39,31 @@ pub struct MmoServerConfig {
     pub zone_id: ZoneId,
     pub world_seed: u64,
     pub bind_addr: SocketAddr,
+    /// Netcode private signing key (configured via `MMO_NETCODE_KEY_HEX`; only falls back to
+    /// `mmo_protocol::dev_auth::DEV_PRIVATE_KEY` when the `dev-auth` feature is enabled).
+    pub private_key: [u8; 32],
     pub link_conditioner: Option<LinkConditionerConfig>,
 }
 
-impl Default for MmoServerConfig {
-    fn default() -> Self {
+impl MmoServerConfig {
+    /// Builds a server config with an explicit 32-byte Netcode private key (usable in production
+    /// builds compiled with `--no-default-features`, where `dev-auth` is excluded).
+    #[must_use]
+    pub fn with_private_key(private_key: [u8; 32]) -> Self {
         Self {
             zone_id: ZoneId::new(1),
             world_seed: DEFAULT_WORLD_SEED,
             bind_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, DEFAULT_SERVER_PORT)),
+            private_key,
             link_conditioner: None,
         }
+    }
+}
+
+#[cfg(feature = "dev-auth")]
+impl Default for MmoServerConfig {
+    fn default() -> Self {
+        Self::with_private_key(mmo_protocol::dev_auth::DEV_PRIVATE_KEY)
     }
 }
 
@@ -57,11 +75,12 @@ pub struct ServerBoundAddr(pub Option<SocketAddr>);
 #[derive(Component, Debug, Default)]
 pub struct ZoneServerEndpoint;
 
-/// Server-side counter allocating sequential `EntityId`s and `SessionId`s.
+/// Server-side counter allocating sequential `EntityId`s, `SessionId`s, and fallback `CharacterId`s.
 #[derive(Resource, Debug)]
 pub(crate) struct ServerIdAllocator {
     next_entity_id: u64,
     next_session_id: u64,
+    next_character_id: u64,
 }
 
 impl Default for ServerIdAllocator {
@@ -69,6 +88,7 @@ impl Default for ServerIdAllocator {
         Self {
             next_entity_id: 1000,
             next_session_id: 1,
+            next_character_id: 100_000,
         }
     }
 }
@@ -85,10 +105,17 @@ impl ServerIdAllocator {
         self.next_session_id += 1;
         id
     }
+
+    pub(crate) fn alloc_character_id(&mut self) -> CharacterId {
+        let id = CharacterId::new(self.next_character_id);
+        self.next_character_id += 1;
+        id
+    }
 }
 
 /// Headless Zone Server plugin wiring `lightyear` server plugins, `MmoProtocolPlugin`, and `MmoSimPlugin`.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "dev-auth", derive(Default))]
 pub struct MmoServerPlugin {
     pub config: MmoServerConfig,
 }
@@ -108,6 +135,7 @@ impl Plugin for MmoServerPlugin {
         .insert_resource(self.config.clone())
         .init_resource::<ServerBoundAddr>()
         .init_resource::<ServerIdAllocator>()
+        .init_resource::<InMemoryCharacterRegistry>()
         .init_resource::<IncomingCombatCommands>()
         .add_systems(Startup, (spawn_server_endpoint, spawn_zone_npcs))
         .add_systems(
@@ -122,7 +150,13 @@ impl Plugin for MmoServerPlugin {
             FixedUpdate,
             (apply_network_inputs, drive_npc_ai_movement).in_set(SimSet::Input),
         )
-        .add_systems(FixedUpdate, process_combat_tick.in_set(SimSet::PostStep))
+        .add_systems(
+            FixedUpdate,
+            (process_combat_tick, sync_active_character_snapshots)
+                .chain()
+                .in_set(SimSet::PostStep),
+        )
+        .add_systems(PostUpdate, sync_active_character_snapshots)
         .add_observer(on_client_link_added)
         .add_observer(on_client_connected);
     }
@@ -131,7 +165,7 @@ impl Plugin for MmoServerPlugin {
 fn spawn_server_endpoint(mut commands: Commands, config: Res<MmoServerConfig>) {
     let netcode_config = NetcodeConfig {
         protocol_id: PROTOCOL_ID,
-        private_key: DEV_PRIVATE_KEY,
+        private_key: config.private_key,
         client_timeout_secs: NETCODE_CLIENT_TIMEOUT_SECS,
         ..default()
     };
@@ -183,12 +217,24 @@ fn on_client_link_added(
     }
 }
 
+fn resolve_character_id_for_peer(
+    peer_id: PeerId,
+    allocator: &mut ServerIdAllocator,
+) -> CharacterId {
+    match peer_id {
+        PeerId::Netcode(client_id) => CharacterId::new(client_id),
+        _ => allocator.alloc_character_id(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn on_client_connected(
     trigger: On<Add<Connected>>,
     mut commands: Commands,
     config: Res<MmoServerConfig>,
     terrain: Res<WorldTerrainConfig>,
     mut allocator: ResMut<ServerIdAllocator>,
+    mut registry: ResMut<InMemoryCharacterRegistry>,
     mut clients: Query<(&RemoteId, Option<&mut MessageSender<ServerWelcome>>), With<LinkOf>>,
 ) {
     let link_entity = trigger.entity;
@@ -199,34 +245,52 @@ fn on_client_connected(
     let peer_id = remote_id.0;
     let entity_id = allocator.alloc_entity_id();
     let session_id = allocator.alloc_session_id();
+    let character_id = resolve_character_id_for_peer(peer_id, &mut allocator);
 
-    // Place players on a bounded, obstacle-free spawn ring in the flat central plaza.
+    // Default spawn on the obstacle-free plaza ring for first-time characters (or dead reconnects).
     let spawn = terrain.spawn_point_for_slot(session_id.raw().saturating_sub(1) as usize);
-    let initial_state = CharacterState::standing_at(spawn.x, spawn.y, spawn.z, 0.0);
-
-    let color = player_palette_color(session_id.raw());
-    let appearance = PlayerAppearance {
-        display_name: format!("Player-{}", session_id.raw()),
+    let default_state = CharacterState::standing_at(spawn.x, spawn.y, spawn.z, 0.0);
+    let default_appearance = PlayerAppearance {
+        display_name: format!("Player-{}", character_id.raw() % 1000),
         archetype: "player_capsule".to_string(),
-        color_rgba: color,
+        color_rgba: player_palette_color(character_id.raw()),
     };
+
+    // Claim authoritative ownership keyed by stable CharacterId (bumping OwnershipEpoch).
+    let snapshot = registry.claim_or_create(
+        character_id,
+        config.zone_id,
+        default_state,
+        default_appearance,
+        CombatVitals::player_default(),
+    );
+
+    let initial_state = snapshot.to_character_state();
+    let appearance = snapshot.to_appearance();
+    let vitals = snapshot.to_vitals();
 
     let player_entity = commands
         .spawn((
             (
                 NetEntityId(entity_id),
+                ActiveCharacterIdentity {
+                    character_id: snapshot.character_id,
+                    zone_id: snapshot.zone_id,
+                    ownership_epoch: snapshot.ownership_epoch,
+                },
                 appearance,
                 initial_state,
                 PendingInput::default(),
                 ActionState::<InputCommand>::default(),
-                Transform::from_translation(initial_state.position),
+                Transform::from_translation(initial_state.position)
+                    .with_rotation(Quat::from_rotation_y(initial_state.yaw)),
             ),
             (
                 UnitFaction(Faction::Player),
-                CombatVitals::player_default(),
+                vitals,
                 CastState::default(),
                 CombatCooldowns::default(),
-                ServerCombatState::new(initial_state.position, initial_state.yaw),
+                ServerCombatState::new(default_state.position, default_state.yaw),
             ),
             (
                 Replicate::to_clients(NetworkTarget::All),
@@ -244,7 +308,9 @@ fn on_client_connected(
         sender.send::<ControlChannel>(ServerWelcome {
             protocol_version: PROTOCOL_VERSION,
             session_id,
-            zone_id: config.zone_id,
+            character_id: snapshot.character_id,
+            ownership_epoch: snapshot.ownership_epoch,
+            zone_id: snapshot.zone_id,
             player_entity_id: entity_id,
             tick_rate_hz: DEFAULT_TICK_RATE_HZ,
             world_seed: config.world_seed,
@@ -253,6 +319,9 @@ fn on_client_connected(
 
     tracing::info!(
         %session_id,
+        character_id = %snapshot.character_id,
+        ownership_epoch = %snapshot.ownership_epoch,
+        zone_id = %snapshot.zone_id,
         %entity_id,
         ?peer_id,
         ?player_entity,

@@ -1,5 +1,7 @@
 pub mod combat;
 pub mod components;
+#[cfg(feature = "dev-auth")]
+pub mod dev_auth;
 pub mod ids;
 pub mod messages;
 
@@ -22,9 +24,9 @@ pub use components::{
 };
 pub use ids::{CharacterId, EntityId, OwnershipEpoch, SessionId, Tick, ZoneId};
 pub use messages::{
-    ClientHello, ControlChannel, DEFAULT_SERVER_PORT, DEFAULT_TICK_RATE_HZ, DEV_PRIVATE_KEY,
-    InputCommand, NETCODE_CLIENT_TIMEOUT_SECS, NETCODE_TOKEN_EXPIRE_SECS, PROTOCOL_ID,
-    PROTOCOL_VERSION, ServerWelcome, sim_tick_duration,
+    ClientHello, ControlChannel, DEFAULT_SERVER_PORT, DEFAULT_TICK_RATE_HZ, InputCommand,
+    NETCODE_CLIENT_TIMEOUT_SECS, NETCODE_TOKEN_EXPIRE_SECS, PROTOCOL_ID, PROTOCOL_VERSION,
+    ServerWelcome, parse_netcode_key_hex, sim_tick_duration,
 };
 
 /// Shared `lightyear` protocol plugin registered identically on `mmo-server` and `mmo-client`
@@ -159,5 +161,22 @@ mod tests {
             ..base
         };
         assert!(should_rollback_character_state(&base, &airborne));
+    }
+
+    #[test]
+    fn parse_netcode_key_hex_validates_length_and_hex_digits() {
+        let valid = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+        let key = parse_netcode_key_hex(valid).expect("valid 64-char hex key");
+        assert_eq!(key[0], 0x00);
+        assert_eq!(key[15], 0x0f);
+        assert_eq!(key[31], 0x1f);
+
+        assert!(parse_netcode_key_hex("deadbeef").is_err());
+        assert!(
+            parse_netcode_key_hex(
+                "zz0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+            )
+            .is_err()
+        );
     }
 }

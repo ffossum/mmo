@@ -1,41 +1,32 @@
 # TASKS.md — Active Phase State
 
 ## Current Focus
-**Active Phase:** Phase 4 — Core Combat, NPCs & Static Mesh/Cave Geometry (Single Zone) (see [PLAN.md](./PLAN.md))
+**Active Phase:** Phase 5 — Data-Driven Zone Manifests & Moving Platforms (Elevators & Ships) (see [PLAN.md](./PLAN.md))
 
 ## Checklist
 
-### 0. Design & Experimentation Setup (Completed)
-- [x] Decide and lock in the core movement & combat style (high-angled free-cursor action combat, V Rising–inspired) and record the decision in `DECISION_LOG.md` (**ADR-018**)
-- [x] Evaluate `lightyear_avian3d` lag compensation (deferred to Phase 8 `LinkConditioner` RTT benchmark; current swept 3D projectiles & telegraphs run cleanly over `avian3d::SpatialQuery`)
+### 1. Data-Driven Zone Manifests (`assets/zones/`, `crates/mmo-sim`, `crates/mmo-server`, `crates/mmo-client`)
+- [ ] Investigate manifest format (`.ron` vs. `.toml`) and define shared plain-text zone manifest schema (terrain mode, static `.glb`/`.col.glb` props, client lights, NPC spawns, moving platform routes)
+- [ ] Migrate PoC zone layout (North Cave prop, plaza obstacles, interior light, NPC spawn table) out of hardcoded Rust into `assets/zones/zone_01/` loaded identically by `mmo-sim`, `mmo-server`, and `mmo-client`
 
-### 1. Identity & Dev Auth Hygiene (`crates/mmo-protocol`, `crates/mmo-server`, `crates/mmo-client`)
-- [ ] Gate `DEV_PRIVATE_KEY` behind an explicit dev-only feature/module so production builds cannot accidentally ship a hardcoded signing key (ADR-016)
-- [ ] Key active player gameplay state by stable `CharacterId` (in-memory until Phase 8 `mmo-storage`) while preserving `ZoneId` and `OwnershipEpoch` boundaries (ADR-017)
+### 2. Tick-Deterministic Moving Platforms & Transport-Relative Protocol (`crates/mmo-protocol`, `crates/mmo-sim`)
+- [ ] Design `TransportId` and tick-deterministic kinematic path evaluation (`(TransportId, SimTick) -> Transform`) supporting cyclic vertical elevators/lifts and multi-waypoint looping ships (with dock dwell pauses)
+- [ ] Extend `CharacterState` and `lerp_character_state` in `mmo-protocol` with transport-relative coordinates (`standing_on: Option<TransportId>` + local position/yaw) so remote interpolation and CSP rollbacks stay rock-solid on moving decks under latency
+- [ ] Update `step_character` in `mmo-sim` for kinematic platform carry, boarding/disembarking transitions, jumping off moving platforms, and disabling idle-sleep while standing on a moving platform
 
-### 2. Core Combat, Stats & Abilities (`crates/mmo-protocol`, `crates/mmo-sim`, `crates/mmo-server`, `crates/mmo-client`)
-- [x] Define replicated combat components (`UnitFaction`, `CombatVitals`, `CastState`, `EnemyTelegraph`, `CombatCooldowns`, `ProjectileState`) and `CombatChannel` messages with server-authoritative aimed skillshots, `0.65x` cast-while-moving slow, and `200 ms` server-side input buffering
-- [x] Implement high-angle free-cursor camera (RMB cursor-lock orbit), combat-aware cursor/movement facing, client HUD (unit frames, cast bar, action bar, floating HP bars, popping damage/heal numbers), VFX (projectiles, cleave, AoE bursts, filling enemy telegraphs), and automated combat tests
+### 3. Client Visuals, Aiming & Demo Transports (`crates/mmo-client`, `crates/mmo-server`)
+- [ ] Render moving platform visuals (geometric PoC or prepared `.glb` + `.col.glb` elevator & ship) synchronized to deterministic sim ticks with smooth `overstep_fraction` frame interpolation
+- [ ] Verify camera tracking, high-angle cursor raycasting, ground AoE clamping, and projectile/combat interactions while riding moving elevators and ships
 
-### 3. NPCs (`crates/mmo-server`, `crates/mmo-client`)
-- [x] Implement server-authoritative NPCs (Training Dummy + 5 hostile NPCs including Cave Lurker with 3D LoS aggro, `mmo-sim` physics chasing, dodgeable cone/circle attack telegraphs, leashing/evade, death & respawn)
-- [ ] Add automated NPC leash/evade & respawn integration test in `crates/mmo-server/tests/combat.rs`
-
-### 4. Cave & Full-Mesh (`Collider::trimesh`) World Geometry (`crates/mmo-sim`, `crates/mmo-client`)
-- [x] Establish Git LFS asset pipeline (`.gitattributes`, `docs/ASSET_PIPELINE.md`, ADR-019) and implement headless `.col.glb` → `avian3d::Collider::trimesh` loader + `WorldGeometrySource` (`ProceduralPoC`, `ProceduralWithMeshes`, `TrimeshOnly`) in `crates/mmo-sim/src/mesh_collider.rs`
-- [x] Add automated `mmo-sim` tests covering GLB node transforms/mirrored winding, heightmap-free cave overhang traversal, ceiling jump blocking, multi-level rooftop walking, projectile ceiling collision, and automatic `assets/**/*.col.glb` validation in `crates/mmo-sim/tests/mesh_collider.rs`
-- [x] Load prepared Blender cave `.glb` + `.col.glb` pair (`assets/models/props/cave/`) in `mmo-sim`, `mmo-server` (with Cave Lurker NPC), and `mmo-client` (with automatic `CaveRoof` cutaway & indoor cursor raycasting)
-
-### 5. Phase 4 Verification
-- [ ] Run `cargo fmt --all -- --check`
-- [ ] Run `cargo clippy --workspace --all-targets --offline -- -D warnings`
-- [ ] Run `cargo test --workspace` and verify `cargo tree -p mmo-server` excludes `bevy_render` / `bevy_winit`
-- [ ] Run live 2-client localhost smoke test covering movement, combat against NPCs, and cave/mesh traversal
+### 4. Phase 5 Verification & Tests
+- [ ] Add `mmo-sim` tests covering deterministic platform pose evaluation, riding carry, boarding/disembarking, jumping off moving platforms, and multi-deck collision
+- [ ] Add `mmo-server` `LinkConditioner` integration test verifying two clients riding a moving ship converge cleanly without deck sliding or rubberbanding
+- [ ] Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `cargo tree -p mmo-server` headless check
+- [ ] Run live 2-client localhost smoke test riding both an elevator and a moving ship together
 
 ## Blockers / Open Questions
-- None.
+- Investigate exact zone manifest format (`.ron` vs. `.toml`) and transport-relative `CharacterState` rollback epsilon when Phase 5 starts.
 
 ## Last Session Summary
-- Integrated the prepared Blender North Cave asset (`assets/models/props/cave/cave.glb` + `cave.col.glb`, tracked via Git LFS) into `mmo-sim`, `mmo-client`, and `mmo-server` with automatic `CaveRoof` cutaway, multi-hit indoor cursor aiming, and 3D eye-to-eye NPC line-of-sight checks (**31/31 tests passing**, committed at `9d5802f`).
-- Updated `PLAN.md`, `TASKS.md`, `DECISION_LOG.md` (**ADR-020**), and architecture docs to move Inventory/Loot to its own phase (Phase 7) and add dedicated phases for Data-Driven Zone Manifests + Moving Platforms (Phase 5) and Headless 3D NavMesh Pathfinding (Phase 6) ahead of Persistence & AOI (Phase 8).
-- Remaining Phase 4 work: dev-key gating, `CharacterId` state keying, NPC leash/evade/respawn test, and final Phase 4 verification.
+- Closed **Phase 4** in `PLAN.md` after completing `dev-auth` key gating (`mmo_protocol::dev_auth::DEV_PRIVATE_KEY` + `MMO_NETCODE_KEY_HEX`), `CharacterId`-keyed `InMemoryCharacterRegistry` with monotonic `OwnershipEpoch` fencing, NPC leash/evade/respawn and reconnect integration tests (**35/35 workspace tests passing**), and live 2-client smoke verification.
+- Reset `TASKS.md` for **Phase 5 — Data-Driven Zone Manifests & Moving Platforms (Elevators & Ships)**.

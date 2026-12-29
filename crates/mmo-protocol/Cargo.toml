@@ -8,6 +8,8 @@ license.workspace = true
 default = []
 client = ["lightyear/client"]
 server = ["lightyear/server"]
+# Enables hardcoded localhost Netcode key for dev/testing; disable for production builds (ADR-016).
+dev-auth = []
 
 [dependencies]
 bevy = { workspace = true, default-features = false, features = ["std"] }

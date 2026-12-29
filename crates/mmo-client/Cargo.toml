@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["dev-auth"]
+# Enables hardcoded localhost Netcode key fallback; pass `--no-default-features` for production.
+dev-auth = ["mmo-protocol/dev-auth"]
+
 [dependencies]
 bevy.workspace = true
 lightyear = { workspace = true, default-features = false, features = [

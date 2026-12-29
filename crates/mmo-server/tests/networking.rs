@@ -8,10 +8,10 @@ use lightyear::prelude::client::input::InputSystems;
 use lightyear::prelude::client::*;
 use lightyear::prelude::input::native::{ActionState, InputMarker};
 use lightyear::prelude::*;
+use mmo_protocol::dev_auth::DEV_PRIVATE_KEY;
 use mmo_protocol::{
-    CharacterState, ClientHello, ControlChannel, DEV_PRIVATE_KEY, EntityId, InputCommand,
-    MmoProtocolPlugin, NetEntityId, PROTOCOL_ID, PROTOCOL_VERSION, PlayerAppearance, ServerWelcome,
-    sim_tick_duration,
+    CharacterState, ClientHello, ControlChannel, EntityId, InputCommand, MmoProtocolPlugin,
+    NetEntityId, PROTOCOL_ID, PROTOCOL_VERSION, PlayerAppearance, ServerWelcome, sim_tick_duration,
 };
 use mmo_server::{MmoServerConfig, MmoServerPlugin, ServerBoundAddr};
 use mmo_sim::{DEFAULT_WORLD_SEED, MmoSimPlugin, PendingInput, SimSet};

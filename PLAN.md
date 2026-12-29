@@ -69,19 +69,21 @@ Sequential, verifiable engineering phases evolving from a clean Rust/Bevy techni
 
 ---
 
-## [ ] Phase 4: Core Combat, NPCs & Static Mesh/Cave Geometry (Single Zone)
+## [x] Phase 4: Core Combat, NPCs & Static Mesh/Cave Geometry (Single Zone)
 **Goal:** Lock in the core moment-to-moment combat & movement loop (ADR-018) and static-mesh cave/overhang pipeline (ADR-019) on a single Zone Server while preserving `CharacterId`, `ZoneId`, and `OwnershipEpoch` boundaries so state remains persistence- and handoff-ready (ADR-016, ADR-017, ADR-020).
 **Dependencies:** Phase 3.
-**High-Level Scope (concrete implementation details tracked in `TASKS.md`):**
-- Lock in the core movement/combat feel (high-angled free-cursor action combat, ADR-018) with server-authoritative stats, vitals, abilities/cooldowns, skillshots, and input buffering keyed by `CharacterId` (in-memory until Phase 8).
-- Server-authoritative NPCs (spawning, 3D LoS aggro, telegraphed attacks, leashing/evade, respawns).
-- Git LFS prepared-asset pipeline and headless `.col.glb` → `avian3d::Collider::trimesh` geometry support for caves, overhangs, and full static-mesh landscapes (ADR-019), validated with the real North Cave asset + automatic roof cutaway and indoor aiming.
-- Gate `DEV_PRIVATE_KEY` behind an explicit dev-only feature/module so production builds cannot accidentally ship a hardcoded signing key.
-**Definition of Done:**
-- `cargo fmt --all -- --check`
-- `cargo clippy --workspace --all-targets -- -D warnings`
-- `cargo test --workspace` passes automated server-authoritative combat, NPC aggro/leash/LoS, and cave/mesh collision & indoor-aiming tests.
-- Playable 2-client vertical slice verified on localhost (movement, combat against NPCs, cave/mesh traversal).
+**Completed Deliverables:**
+- `crates/mmo-protocol`: combat protocol (`CombatChannel`, `UnitFaction`, `CombatVitals`, `CastState`, `EnemyTelegraph`, `CombatCooldowns`, `ProjectileState`, `AimData`, `UseAbilityRequest`, `UpdateCastAimRequest`, `CancelCastRequest`, `CombatEvent`, `ActionError`); feature-gated `dev_auth::DEV_PRIVATE_KEY` (`dev-auth` off by default in `mmo-protocol`, opt-out via `--no-default-features` on binaries) + `parse_netcode_key_hex`; `character_id` and `ownership_epoch` in `ServerWelcome`.
+- `crates/mmo-sim`: high-angled free-cursor action combat math (`mmo-sim::combat`: melee cleaves, swept 3D projectiles, ground AoEs, enemy telegraphs, `0.65x` cast-while-moving slow, multi-hit indoor ceiling/backface-piercing cursor raycasting, multi-hit walkable floor clamping, and shared 3D eye-to-eye `has_line_of_sight`); pure-Rust headless `.col.glb` → `avian3d::Collider::trimesh` loader + `WorldGeometrySource` (`mesh_collider.rs`) and real North Cave (`assets/models/props/cave/cave.col.glb`) integration.
+- `crates/mmo-server`: server-authoritative combat resolution (`200 ms` input buffer, live cast-aim steering, 30 Hz projectiles), 6 zone NPCs (Training Dummy + 5 hostile NPCs including **Cave Lurker** with 3D LoS aggro, dodgeable cone/circle telegraphs, leashing/evade, death & respawn), and `InMemoryCharacterRegistry` / `ActiveCharacterIdentity` / `CharacterSnapshot` keyed by stable `CharacterId` with monotonic `OwnershipEpoch` fencing (`character_state.rs`).
+- `crates/mmo-client`: V Rising–inspired high-angle camera (`~49°` pitch, RMB cursor-lock orbit, combat/cast cursor facing vs. OOC movement facing), unit frames, cast bar, action bar, floating HP bars, popping damage/heal numbers, filling ground telegraphs, North Cave `cave.glb` rendering via Git LFS (`WorldAssetRoot`, automatic `CaveRoof` cutaway, warm interior lighting, wall-aware projectile aiming), and `F3` HUD showing `character_id` / `ownership_epoch`.
+**Definition of Done (Verified):**
+- `cargo fmt --all -- --check` — passed.
+- `cargo clippy --workspace --all-targets -- -D warnings` — passed (0 warnings).
+- `cargo check -p mmo-protocol/mmo-server/mmo-client --no-default-features` — passed (zero hardcoded `DEV_PRIVATE_KEY` compiled into production builds).
+- `cargo tree -p mmo-server` — verified zero `bevy_render`, `bevy_winit`, or `bevy_gltf` dependencies.
+- `cargo test --workspace` — passed (**35/35**: `5/5` `mmo-client`, `4/4` `mmo-protocol`, `1/1` `mmo-server` unit + `4/4` combat + `2/2` networking, `5/5` `mmo-sim` combat + `5/5` mesh_collider + `9/9` simulation).
+- Live 2-client localhost smoke test — verified movement, combat against NPCs, North Cave traversal/cutaway/indoor aiming, 3D Cave Lurker LoS, and `CharacterId` reconnect state restoration.
 
 ---
 

@@ -8,7 +8,7 @@ use lightyear::prelude::input::native::{ActionState, InputMarker};
 use lightyear::prelude::*;
 use mmo_protocol::{
     ActionError, ActionErrorKind, CancelCastRequest, CharacterState, ClientHello, CombatChannel,
-    CombatEvent, CombatVitals, ControlChannel, DEFAULT_SERVER_PORT, DEV_PRIVATE_KEY, InputCommand,
+    CombatEvent, CombatVitals, ControlChannel, DEFAULT_SERVER_PORT, InputCommand,
     MmoProtocolPlugin, NETCODE_CLIENT_TIMEOUT_SECS, NETCODE_TOKEN_EXPIRE_SECS, PROTOCOL_ID,
     PROTOCOL_VERSION, ServerWelcome, UpdateCastAimRequest, UseAbilityRequest, sim_tick_duration,
 };
@@ -25,18 +25,30 @@ pub struct ClientNetConfig {
     pub client_id: u64,
     pub display_name: String,
     pub world_seed: u64,
+    /// Netcode private key (configured via `MMO_NETCODE_KEY_HEX` or auth token in production;
+    /// falls back to `mmo_protocol::dev_auth::DEV_PRIVATE_KEY` only with `dev-auth` enabled).
+    pub private_key: [u8; 32],
     pub link_conditioner: Option<LinkConditionerConfig>,
 }
 
-impl Default for ClientNetConfig {
-    fn default() -> Self {
+impl ClientNetConfig {
+    #[must_use]
+    pub fn with_private_key(private_key: [u8; 32]) -> Self {
         Self {
             server_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, DEFAULT_SERVER_PORT)),
             client_id: 1,
             display_name: "Adventurer".to_string(),
             world_seed: DEFAULT_WORLD_SEED,
+            private_key,
             link_conditioner: None,
         }
+    }
+}
+
+#[cfg(feature = "dev-auth")]
+impl Default for ClientNetConfig {
+    fn default() -> Self {
+        Self::with_private_key(mmo_protocol::dev_auth::DEV_PRIVATE_KEY)
     }
 }
 
@@ -113,7 +125,8 @@ pub struct ClientConnectionEntity;
 
 /// Headless-safe client networking plugin wiring `lightyear` `ClientPlugins`, `MmoProtocolPlugin`,
 /// and `MmoSimPlugin` for CSP, rollback reconciliation, and remote interpolation.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "dev-auth", derive(Default))]
 pub struct MmoClientNetPlugin {
     pub config: ClientNetConfig,
 }
@@ -161,7 +174,7 @@ fn spawn_client_connection(commands: &mut Commands, config: &ClientNetConfig) ->
     let auth = Authentication::Manual {
         server_addr: config.server_addr,
         client_id: config.client_id,
-        private_key: DEV_PRIVATE_KEY,
+        private_key: config.private_key,
         protocol_id: PROTOCOL_ID,
     };
 

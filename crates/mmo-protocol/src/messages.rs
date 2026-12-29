@@ -4,7 +4,7 @@ use bevy::ecs::entity::{EntityMapper, MapEntities};
 use bevy::prelude::Reflect;
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{EntityId, SessionId, ZoneId};
+use crate::ids::{CharacterId, EntityId, OwnershipEpoch, SessionId, ZoneId};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const PROTOCOL_ID: u64 = 0x4D4D_4F5F_5631_0001;
@@ -14,12 +14,30 @@ pub const DEFAULT_SERVER_PORT: u16 = 5000;
 pub const NETCODE_CLIENT_TIMEOUT_SECS: i32 = 15;
 pub const NETCODE_TOKEN_EXPIRE_SECS: i32 = 60;
 
-/// Development-only Netcode private key for local testing and PoC.
-/// Production deployments must issue per-session signed `ConnectToken`s from an Auth service.
-pub const DEV_PRIVATE_KEY: [u8; 32] = [
-    0x4D, 0x4D, 0x4F, 0x5F, 0x44, 0x45, 0x56, 0x5F, 0x4B, 0x45, 0x59, 0x5F, 0x44, 0x4F, 0x5F, 0x4E,
-    0x4F, 0x54, 0x5F, 0x55, 0x53, 0x45, 0x5F, 0x49, 0x4E, 0x5F, 0x50, 0x52, 0x4F, 0x44, 0x21, 0x21,
-];
+/// Parses a 64-character hex string (e.g. from `MMO_NETCODE_KEY_HEX`) into a 32-byte Netcode key.
+pub fn parse_netcode_key_hex(hex: &str) -> Result<[u8; 32], &'static str> {
+    let trimmed = hex.trim();
+    if trimmed.len() != 64 {
+        return Err("Netcode key hex must be exactly 64 hexadecimal characters (32 bytes)");
+    }
+    let bytes = trimmed.as_bytes();
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let hi = decode_hex_nibble(bytes[i * 2])?;
+        let lo = decode_hex_nibble(bytes[i * 2 + 1])?;
+        out[i] = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+fn decode_hex_nibble(b: u8) -> Result<u8, &'static str> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err("Netcode key hex contains non-hexadecimal characters"),
+    }
+}
 
 /// Exact shared fixed-tick duration used by `mmo-sim` and `lightyear` (`30 Hz`).
 #[must_use]
@@ -37,11 +55,13 @@ pub struct ClientHello {
     pub display_name: String,
 }
 
-/// Reliable Server -> Client session welcome carrying initial zone & terrain metadata.
+/// Reliable Server -> Client session welcome carrying initial zone, identity & terrain metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Reflect)]
 pub struct ServerWelcome {
     pub protocol_version: u32,
     pub session_id: SessionId,
+    pub character_id: CharacterId,
+    pub ownership_epoch: OwnershipEpoch,
     pub zone_id: ZoneId,
     pub player_entity_id: EntityId,
     pub tick_rate_hz: u16,

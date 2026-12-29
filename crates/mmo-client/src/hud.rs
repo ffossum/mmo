@@ -120,8 +120,10 @@ fn update_debug_hud_text(
 
     let status_line = match (is_connected, disconnected, &welcome.0) {
         (true, _, Some(w)) => format!(
-            "Status: CONNECTED | {} | {} | {} | RTT: {:.1} ms",
+            "Status: CONNECTED | {} | {} ({}) | {} | {} | RTT: {:.1} ms",
             w.zone_id,
+            w.character_id,
+            w.ownership_epoch,
             w.session_id,
             w.player_entity_id,
             rtt_ms.unwrap_or(0.0)

@@ -11,7 +11,26 @@ use mmo_client::input::PlayerInputPlugin;
 use mmo_client::net::{ClientNetConfig, MmoClientNetPlugin};
 use mmo_client::targeting::TargetingAndCombatInputPlugin;
 use mmo_client::world::WorldRenderPlugin;
-use mmo_protocol::PROTOCOL_VERSION;
+use mmo_protocol::{PROTOCOL_VERSION, parse_netcode_key_hex};
+
+fn load_client_private_key() -> [u8; 32] {
+    if let Ok(hex) = std::env::var("MMO_NETCODE_KEY_HEX") {
+        return parse_netcode_key_hex(&hex)
+            .unwrap_or_else(|err| panic!("invalid MMO_NETCODE_KEY_HEX: {err}"));
+    }
+
+    #[cfg(feature = "dev-auth")]
+    {
+        mmo_protocol::dev_auth::DEV_PRIVATE_KEY
+    }
+
+    #[cfg(not(feature = "dev-auth"))]
+    {
+        panic!(
+            "MMO_NETCODE_KEY_HEX (64 hex chars) is required when compiled without the `dev-auth` feature"
+        );
+    }
+}
 
 fn default_unique_client_id() -> u64 {
     let nanos = SystemTime::now()
@@ -23,10 +42,8 @@ fn default_unique_client_id() -> u64 {
 }
 
 fn parse_client_config() -> ClientNetConfig {
-    let mut config = ClientNetConfig {
-        client_id: default_unique_client_id(),
-        ..Default::default()
-    };
+    let mut config = ClientNetConfig::with_private_key(load_client_private_key());
+    config.client_id = default_unique_client_id();
 
     if let Ok(addr_str) = std::env::var("MMO_SERVER_ADDR")
         && let Ok(parsed) = addr_str.parse::<SocketAddr>()
