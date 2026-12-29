@@ -10,10 +10,11 @@ use lightyear::prelude::input::native::{ActionState, InputMarker};
 use lightyear::prelude::*;
 use mmo_protocol::dev_auth::DEV_PRIVATE_KEY;
 use mmo_protocol::{
-    CharacterState, ClientHello, ControlChannel, EntityId, InputCommand, MmoProtocolPlugin,
-    NetEntityId, PROTOCOL_ID, PROTOCOL_VERSION, PlayerAppearance, ServerWelcome, Tick, TransportId,
-    sim_tick_duration,
+    CharacterId, CharacterState, ClientHello, ControlChannel, EntityId, InputCommand,
+    MmoProtocolPlugin, NetEntityId, PROTOCOL_ID, PROTOCOL_VERSION, PlayerAppearance, ServerWelcome,
+    Tick, TransportId, sim_tick_duration,
 };
+use mmo_server::character_state::InMemoryCharacterRegistry;
 use mmo_server::{MmoServerConfig, MmoServerPlugin, ServerBoundAddr};
 use mmo_sim::{
     ActiveTransports, DEFAULT_WORLD_SEED, MmoSimPlugin, PendingInput, SimPreSet, SimSet, SimTick,
@@ -667,5 +668,165 @@ fn two_clients_ride_moving_ship_under_link_conditioner_without_sliding() {
         "c2 remote local {:?} slid relative to stationary server local {:?}",
         c2_remote_1.transport_local_pos,
         s1.transport_local_pos
+    );
+}
+
+#[test]
+fn reconnect_after_disconnecting_on_ship_or_mid_air_never_suspends_character() {
+    let (mut server, addr) = build_headless_server(None);
+    let client_id = 888_u64;
+    let ship_id = TransportId::new(2);
+
+    // 1. Connect client, place on SouthBoardingPier, and walk south onto the docked Stormwind Ferry.
+    let mut client1 = build_headless_client(addr, client_id, "Sailor", None);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let entity_id1 = loop {
+        server.update();
+        client1.update();
+        if let Some(w) = client1.world().resource::<TestWelcome>().0.clone()
+            && client1.world().resource::<TestLocalPlayer>().0.is_some()
+        {
+            break w.player_entity_id;
+        }
+        assert!(Instant::now() < deadline, "client1 failed to connect");
+        std::thread::sleep(Duration::from_millis(8));
+    };
+
+    // Place on static SouthBoardingPier so the safe static ground snapshot is recorded there.
+    let pier_state = CharacterState::standing_at(-1.0, 0.30, 14.8, std::f32::consts::PI);
+    {
+        let world = server.world_mut();
+        let mut q = world.query::<(&NetEntityId, &mut CharacterState, &mut Transform)>();
+        for (id, mut st, mut tf) in q.iter_mut(world) {
+            if id.0 == entity_id1 {
+                *st = pier_state;
+                tf.translation = pier_state.position;
+            }
+        }
+    }
+    step_apps_for(&mut [&mut server, &mut client1], Duration::from_millis(200));
+
+    // Walk south (+Z, yaw=PI) onto the docked Stormwind Ferry.
+    client1.world_mut().resource_mut::<TestDesiredInput>().0 = InputCommand {
+        move_forward: 1.0,
+        yaw: std::f32::consts::PI,
+        ..Default::default()
+    };
+    step_apps_for(&mut [&mut server, &mut client1], Duration::from_millis(650));
+    client1.world_mut().resource_mut::<TestDesiredInput>().0 = InputCommand::default();
+
+    // Wait for the ferry to depart and climb well above the pier.
+    let cruise_deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        server.update();
+        client1.update();
+        if let Some(st) = server_player_state(&mut server, entity_id1)
+            && st.standing_on == Some(ship_id)
+            && st.position.y > 3.5
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < cruise_deadline,
+            "timed out waiting for player to cruise high aboard Stormwind Ferry"
+        );
+        std::thread::sleep(Duration::from_millis(8));
+    }
+
+    // Disconnect client1 while high in the air aboard the cruising ship.
+    {
+        let world = client1.world_mut();
+        let mut q = world.query_filtered::<Entity, With<TestClientEndpoint>>();
+        let conn_entity = q.single(world).unwrap();
+        world.trigger(Disconnect {
+            entity: conn_entity,
+        });
+    }
+    step_apps_for(&mut [&mut server, &mut client1], Duration::from_millis(300));
+    drop(client1);
+
+    // 2. Reconnect with the same character and send ZERO movement input.
+    let mut client2 = build_headless_client(addr, client_id, "Sailor", None);
+    let deadline2 = Instant::now() + Duration::from_secs(5);
+    let entity_id2 = loop {
+        server.update();
+        client2.update();
+        if let Some(w) = client2.world().resource::<TestWelcome>().0.clone()
+            && client2.world().resource::<TestLocalPlayer>().0.is_some()
+        {
+            break w.player_entity_id;
+        }
+        assert!(Instant::now() < deadline2, "client2 failed to reconnect");
+        std::thread::sleep(Duration::from_millis(8));
+    };
+
+    // Let idle ticks run with neutral input.
+    step_apps_for(&mut [&mut server, &mut client2], Duration::from_millis(400));
+
+    let restored_server = server_player_state(&mut server, entity_id2).unwrap();
+    assert!(
+        restored_server.grounded && restored_server.standing_on.is_none(),
+        "reconnected player must settle grounded on static pier/ground without input, got {restored_server:?}"
+    );
+    assert!(
+        restored_server.position.y < 2.0,
+        "reconnected player must NOT restore at mid-voyage ship altitude, got {:?}",
+        restored_server.position
+    );
+
+    // Disconnect client2 and inject a mid-air snapshot to verify that even if a persisted
+    // position lacks ground support beneath it, reconnecting NEVER hangs in mid-air until input.
+    {
+        let world = client2.world_mut();
+        let mut q = world.query_filtered::<Entity, With<TestClientEndpoint>>();
+        let conn_entity = q.single(world).unwrap();
+        world.trigger(Disconnect {
+            entity: conn_entity,
+        });
+    }
+    step_apps_for(&mut [&mut server, &mut client2], Duration::from_millis(300));
+    drop(client2);
+
+    {
+        let mut reg = server
+            .world_mut()
+            .resource_mut::<InMemoryCharacterRegistry>();
+        let mut snap = reg
+            .get(CharacterId::new(client_id))
+            .expect("existing snapshot")
+            .clone();
+        snap.position = Vec3::new(0.0, 6.5, 0.0);
+        reg.save_fenced(snap).expect("save mid-air test snapshot");
+    }
+
+    let mut client3 = build_headless_client(addr, client_id, "Sailor", None);
+    let deadline3 = Instant::now() + Duration::from_secs(5);
+    let entity_id3 = loop {
+        server.update();
+        client3.update();
+        if let Some(w) = client3.world().resource::<TestWelcome>().0.clone()
+            && client3.world().resource::<TestLocalPlayer>().0.is_some()
+        {
+            break w.player_entity_id;
+        }
+        assert!(Instant::now() < deadline3, "client3 failed to reconnect");
+        std::thread::sleep(Duration::from_millis(8));
+    };
+
+    // Keep movement input completely neutral — gravity must still pull the character down!
+    step_apps_for(
+        &mut [&mut server, &mut client3],
+        Duration::from_millis(1200),
+    );
+
+    let landed_server = server_player_state(&mut server, entity_id3).unwrap();
+    let landed_client = client_predicted_state(&mut client3).unwrap();
+    assert!(
+        landed_server.grounded && landed_server.position.y < 1.2,
+        "mid-air reconnected character must fall immediately under gravity without input, got {landed_server:?}"
+    );
+    assert!(
+        landed_client.grounded && landed_client.position.y < 1.2,
+        "client predicted state must also fall and land without input, got {landed_client:?}"
     );
 }

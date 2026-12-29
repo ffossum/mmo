@@ -42,13 +42,19 @@ pub struct CharacterSnapshot {
 }
 
 impl CharacterSnapshot {
+    /// Converts a persisted snapshot into an initial `CharacterState` for spawning/reconnecting.
+    ///
+    /// Deliberately starts with `grounded: false` so `mmo-sim`'s idle physics sleep does not skip
+    /// the first spatial ground check: on tick 1, characters on static ground immediately settle
+    /// to `grounded: true`, characters over a docked transport attach to it, and characters at an
+    /// unsupported position immediately fall under gravity instead of hanging in mid-air.
     #[must_use]
     pub fn to_character_state(&self) -> CharacterState {
         CharacterState {
             position: self.position,
             velocity: Vec3::ZERO,
             yaw: self.yaw,
-            grounded: true,
+            grounded: false,
             standing_on: None,
             transport_local_pos: Vec3::ZERO,
             transport_local_yaw: 0.0,
