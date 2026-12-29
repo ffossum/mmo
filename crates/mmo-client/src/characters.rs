@@ -2,11 +2,12 @@ use bevy::prelude::*;
 use lightyear::prelude::{Interpolated, Predicted, is_in_rollback};
 use mmo_protocol::{
     CHARACTER_CYLINDER_LENGTH, CHARACTER_RADIUS, CharacterState, CombatVitals, PlayerAppearance,
-    lerp_angle,
+    TransportId, lerp_angle,
 };
 use mmo_sim::SimSet;
 
 use crate::hud::DebugHudState;
+use crate::transports::{RenderedTransportPoses, TransportVisualSet};
 
 const VISUAL_CORRECTION_DECAY_RATE: f32 = 14.0;
 const VISUAL_SNAP_DISTANCE: f32 = 3.0;
@@ -21,6 +22,12 @@ pub struct CharacterVisual {
     pub curr_pos: Vec3,
     pub prev_yaw: f32,
     pub curr_yaw: f32,
+    pub prev_standing_on: Option<TransportId>,
+    pub curr_standing_on: Option<TransportId>,
+    pub prev_local_pos: Vec3,
+    pub curr_local_pos: Vec3,
+    pub prev_local_yaw: f32,
+    pub curr_local_yaw: f32,
     pub visual_offset: Vec3,
     pub last_rendered_pos: Vec3,
 }
@@ -34,6 +41,11 @@ pub struct HasVisualRig(pub Entity);
 pub struct DebugGhostVisual {
     pub sim_entity: Entity,
 }
+
+/// System set in `Update` where character visuals update their transforms (after transports,
+/// before camera tracking and floating world-space HP bars).
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CharacterVisualSet;
 
 /// Spawns geometric capsule + facing-visor visuals for local `Predicted` and remote `Interpolated`
 /// players, applying smooth frame interpolation and exponential visual rollback error decay.
@@ -55,7 +67,9 @@ impl Plugin for CharacterVisualsPlugin {
                 update_debug_ghost_visuals,
                 cleanup_orphaned_visuals,
             )
-                .chain(),
+                .chain()
+                .in_set(CharacterVisualSet)
+                .after(TransportVisualSet),
         );
     }
 }
@@ -141,6 +155,12 @@ fn spawn_missing_character_visuals(
                     curr_pos: state.position,
                     prev_yaw: state.yaw,
                     curr_yaw: state.yaw,
+                    prev_standing_on: state.standing_on,
+                    curr_standing_on: state.standing_on,
+                    prev_local_pos: state.transport_local_pos,
+                    curr_local_pos: state.transport_local_pos,
+                    prev_local_yaw: state.transport_local_yaw,
+                    curr_local_yaw: state.transport_local_yaw,
                     visual_offset: Vec3::ZERO,
                     last_rendered_pos: state.position,
                 },
@@ -213,8 +233,16 @@ fn capture_predicted_visual_step(
 
         // Detect discontinuous jump (e.g., lightyear rollback correction) by comparing the
         // previous tick's logical position against where the character actually stepped from.
+        // When riding the same transport, compare in transport-local space so fast ship motion
+        // never falsely trips the rollback smoothing threshold.
         let expected_step_limit = 0.6; // > max single-tick travel at 7 m/s (0.23m) + jump
-        let step_delta = state.position - visual.curr_pos;
+        let same_transport =
+            state.standing_on.is_some() && state.standing_on == visual.curr_standing_on;
+        let step_delta = if same_transport {
+            state.transport_local_pos - visual.curr_local_pos
+        } else {
+            state.position - visual.curr_pos
+        };
         if step_delta.length() > expected_step_limit {
             let visual_err = visual.last_rendered_pos - state.position;
             if visual_err.length() <= VISUAL_SNAP_DISTANCE
@@ -225,19 +253,27 @@ fn capture_predicted_visual_step(
                 visual.visual_offset = Vec3::ZERO;
             }
             visual.prev_pos = state.position;
+            visual.prev_local_pos = state.transport_local_pos;
         } else {
             visual.prev_pos = visual.curr_pos;
+            visual.prev_local_pos = visual.curr_local_pos;
         }
 
         visual.curr_pos = state.position;
         visual.prev_yaw = visual.curr_yaw;
         visual.curr_yaw = state.yaw;
+        visual.prev_standing_on = visual.curr_standing_on;
+        visual.curr_standing_on = state.standing_on;
+        visual.curr_local_pos = state.transport_local_pos;
+        visual.prev_local_yaw = visual.curr_local_yaw;
+        visual.curr_local_yaw = state.transport_local_yaw;
     }
 }
 
 fn update_character_visuals(
     time: Res<Time>,
     fixed_time: Res<Time<Fixed>>,
+    rendered_transports: Option<Res<RenderedTransportPoses>>,
     sim_states: Query<(&CharacterState, Option<&CombatVitals>)>,
     mut visuals: Query<(&mut CharacterVisual, &mut Transform)>,
 ) {
@@ -256,15 +292,35 @@ fn update_character_visuals(
             if visual.visual_offset.length_squared() < 1e-6 {
                 visual.visual_offset = Vec3::ZERO;
             }
-            let interp_pos = visual.prev_pos.lerp(visual.curr_pos, alpha);
+            let (interp_pos, interp_yaw) = if let Some(tid) = visual.curr_standing_on
+                && visual.prev_standing_on == Some(tid)
+                && let Some(tpose) = rendered_transports.as_deref().and_then(|rt| rt.0.get(&tid))
+            {
+                let local_pos = visual.prev_local_pos.lerp(visual.curr_local_pos, alpha);
+                let local_yaw = lerp_angle(visual.prev_local_yaw, visual.curr_local_yaw, alpha);
+                (
+                    tpose.transform_point(local_pos),
+                    (tpose.yaw + local_yaw).rem_euclid(std::f32::consts::TAU),
+                )
+            } else {
+                (
+                    visual.prev_pos.lerp(visual.curr_pos, alpha),
+                    lerp_angle(visual.prev_yaw, visual.curr_yaw, alpha),
+                )
+            };
             let rendered_pos = interp_pos + visual.visual_offset;
-            let interp_yaw = lerp_angle(visual.prev_yaw, visual.curr_yaw, alpha);
             visual.last_rendered_pos = rendered_pos;
             (rendered_pos, interp_yaw)
         } else {
-            // Remote entities are already smoothly interpolated by `lightyear`'s InterpolationPlugin.
-            visual.last_rendered_pos = state.position;
-            (state.position, state.yaw)
+            // Remote entities on moving transports anchor to the transport's current sub-frame
+            // deck pose using their interpolated transport-local coords (zero deck sliding under RTT).
+            let (resolved_pos, resolved_yaw) = rendered_transports
+                .as_deref()
+                .map_or((state.position, state.yaw), |rt| {
+                    rt.resolve_character_pose(state)
+                });
+            visual.last_rendered_pos = resolved_pos;
+            (resolved_pos, resolved_yaw)
         };
 
         let mut rot = Quat::from_rotation_y(yaw);

@@ -129,6 +129,7 @@ fn character_falls_and_lands_on_terrain_heightfield() {
         velocity: Vec3::ZERO,
         yaw: 0.0,
         grounded: false,
+        ..Default::default()
     };
     let entity = spawn_test_character(&mut app, start);
 

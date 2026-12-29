@@ -14,9 +14,12 @@ use mmo_protocol::{
     CastState, CharacterId, CharacterState, ClientHello, CombatCooldowns, CombatVitals,
     ControlChannel, DEFAULT_SERVER_PORT, DEFAULT_TICK_RATE_HZ, EntityId, Faction, InputCommand,
     MmoProtocolPlugin, NETCODE_CLIENT_TIMEOUT_SECS, NetEntityId, PROTOCOL_ID, PROTOCOL_VERSION,
-    PlayerAppearance, ServerWelcome, SessionId, UnitFaction, ZoneId, sim_tick_duration,
+    PlayerAppearance, ServerWelcome, SessionId, Tick, UnitFaction, ZoneId, sim_tick_duration,
 };
-use mmo_sim::{DEFAULT_WORLD_SEED, MmoSimPlugin, PendingInput, SimSet, WorldTerrainConfig};
+use mmo_sim::{
+    DEFAULT_WORLD_SEED, MmoSimPlugin, PendingInput, SimPreSet, SimSet, SimTick,
+    SimTickDrivenExternally, WorldTerrainConfig, ZoneManifest,
+};
 
 use crate::character_state::{
     ActiveCharacterIdentity, InMemoryCharacterRegistry, sync_active_character_snapshots,
@@ -130,6 +133,7 @@ impl Plugin for MmoServerPlugin {
         .add_plugins(MmoProtocolPlugin)
         .add_plugins(MmoSimPlugin { world_seed })
         .add_plugins(ServerCombatPlugin)
+        .insert_resource(SimTickDrivenExternally)
         .insert_resource(ReplicationMetadata::new(sim_tick_duration()))
         .insert_resource(self.config.clone())
         .init_resource::<ServerBoundAddr>()
@@ -137,6 +141,10 @@ impl Plugin for MmoServerPlugin {
         .init_resource::<InMemoryCharacterRegistry>()
         .add_systems(Startup, (spawn_server_endpoint, spawn_zone_npcs))
         .add_systems(Update, (record_bound_addr, handle_client_hellos))
+        .add_systems(
+            FixedPreUpdate,
+            sync_sim_tick_from_local_timeline.in_set(SimPreSet::SyncTick),
+        )
         .add_systems(
             FixedUpdate,
             (apply_network_inputs, drive_npc_ai_movement).in_set(SimSet::Input),
@@ -223,6 +231,7 @@ fn on_client_connected(
     trigger: On<Add<Connected>>,
     mut commands: Commands,
     config: Res<MmoServerConfig>,
+    manifest: Res<ZoneManifest>,
     terrain: Res<WorldTerrainConfig>,
     mut allocator: ResMut<ServerIdAllocator>,
     mut registry: ResMut<InMemoryCharacterRegistry>,
@@ -238,8 +247,9 @@ fn on_client_connected(
     let session_id = allocator.alloc_session_id();
     let character_id = resolve_character_id_for_peer(peer_id, &mut allocator);
 
-    // Default spawn on the obstacle-free plaza ring for first-time characters (or dead reconnects).
-    let spawn = terrain.spawn_point_for_slot(session_id.raw().saturating_sub(1) as usize);
+    // Default spawn on the obstacle-free plaza ring (or TrimeshOnly spawn list) from ZoneManifest.
+    let spawn =
+        manifest.spawn_point_for_slot(session_id.raw().saturating_sub(1) as usize, &terrain);
     let default_state = CharacterState::standing_at(spawn.x, spawn.y, spawn.z, 0.0);
     let default_appearance = PlayerAppearance {
         display_name: format!("Player-{}", character_id.raw() % 1000),
@@ -341,6 +351,12 @@ fn handle_client_hellos(
             }
         }
     }
+}
+
+/// Synchronizes `mmo-sim`'s `SimTick` to `lightyear`'s authoritative `LocalTimeline` tick at the
+/// start of every fixed step so deterministic transports match clients tick-for-tick (ADR-021).
+fn sync_sim_tick_from_local_timeline(timeline: Res<LocalTimeline>, mut sim_tick: ResMut<SimTick>) {
+    sim_tick.0 = Tick::new(u64::from(timeline.tick().0));
 }
 
 /// Copies the latest `lightyear` client `ActionState<InputCommand>` into `mmo-sim`'s `PendingInput`

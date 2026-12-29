@@ -17,6 +17,7 @@ avian3d = "0.8"
 bevy = "0.20"
 gltf = { version = "1.4", default-features = false, features = ["utils", "names"] }
 lightyear = "0.31"
+ron = "0.12"
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 tracing = "0.1"

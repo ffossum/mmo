@@ -4,8 +4,10 @@ use avian3d::prelude::*;
 use bevy::prelude::*;
 pub use mmo_protocol::{
     CHARACTER_CYLINDER_LENGTH, CHARACTER_HALF_HEIGHT, CHARACTER_RADIUS, CharacterState,
-    DEFAULT_TICK_RATE_HZ, InputCommand, NetEntityId, SKIN_WIDTH,
+    DEFAULT_TICK_RATE_HZ, InputCommand, NetEntityId, SKIN_WIDTH, TransportId,
 };
+
+use crate::transport::ActiveTransports;
 
 pub const SIM_TICK_RATE_HZ: u16 = DEFAULT_TICK_RATE_HZ;
 pub const SIM_DT: f32 = 1.0 / (SIM_TICK_RATE_HZ as f32);
@@ -27,6 +29,7 @@ pub enum GameLayer {
     #[default]
     Default,
     WorldStatic,
+    MovingPlatform,
     Player,
 }
 
@@ -41,10 +44,17 @@ pub fn character_collider() -> &'static Collider {
     CAPSULE.get_or_init(|| Collider::capsule(CHARACTER_RADIUS, CHARACTER_CYLINDER_LENGTH))
 }
 
-/// Returns a `SpatialQueryFilter` matching only static world geometry.
+/// Returns a `SpatialQueryFilter` matching only static world geometry (terrain, obstacles, caves).
 #[must_use]
 pub fn world_static_filter() -> SpatialQueryFilter {
     SpatialQueryFilter::from_mask(GameLayer::WorldStatic)
+}
+
+/// Returns a `SpatialQueryFilter` matching all walkable/solid world surfaces (static world geometry
+/// plus kinematic moving platforms/transports).
+#[must_use]
+pub fn world_solid_filter() -> SpatialQueryFilter {
+    SpatialQueryFilter::from_mask([GameLayer::WorldStatic, GameLayer::MovingPlatform])
 }
 
 #[inline]
@@ -88,7 +98,7 @@ fn check_ground(
     }
 }
 
-/// Pure fixed-timestep kinematic character controller using `avian3d` `SpatialQuery`.
+/// Pure fixed-timestep kinematic character controller using `avian3d` `SpatialQuery` (static world).
 #[must_use]
 pub fn step_character(
     state: CharacterState,
@@ -101,10 +111,6 @@ pub fn step_character(
 }
 
 /// Pure fixed-timestep kinematic character controller supporting slowed movement while casting.
-///
-/// When `is_casting` is `true`, horizontal movement in all directions is scaled to
-/// `CAST_MOVE_SPEED_MULTIPLIER` (`0.65`, matching backpedal speed) without double-penalizing
-/// backward movement.
 #[must_use]
 pub fn step_character_with_casting(
     state: CharacterState,
@@ -114,10 +120,38 @@ pub fn step_character_with_casting(
     spatial_query: &SpatialQuery,
     filter: &SpatialQueryFilter,
 ) -> CharacterState {
+    let empty_transports = ActiveTransports::default();
+    step_character_full(
+        state,
+        raw_input,
+        dt,
+        is_casting,
+        spatial_query,
+        filter,
+        &empty_transports,
+    )
+}
+
+/// Full fixed-timestep kinematic character controller supporting casting slow AND deterministic
+/// kinematic moving platforms (carry, boarding/disembarking, jump-off velocity inheritance, and
+/// disabling idle physics sleep while riding a transport).
+#[must_use]
+pub fn step_character_full(
+    state: CharacterState,
+    raw_input: InputCommand,
+    dt: f32,
+    is_casting: bool,
+    spatial_query: &SpatialQuery,
+    filter: &SpatialQueryFilter,
+    transports: &ActiveTransports,
+) -> CharacterState {
     let input = raw_input.sanitized();
 
-    // Idle physics sleep: grounded stationary characters with neutral input skip all spatial queries.
+    // Idle physics sleep: grounded stationary characters on STATIC ground with neutral input skip
+    // all spatial queries. Characters standing on a moving transport NEVER idle-sleep so carry
+    // updates run every tick (while `set_if_neq` still suppresses replication while docked!).
     if state.grounded
+        && state.standing_on.is_none()
         && state.velocity == Vec3::ZERO
         && input.move_forward == 0.0
         && input.move_right == 0.0
@@ -133,6 +167,38 @@ pub fn step_character_with_casting(
 
     let mut pos = state.position;
     let mut vel = state.velocity;
+
+    // 0. Kinematic platform carry: if standing on a transport on the previous tick, carry the
+    // character directly to the transport's exact current tick pose using transport-local coords
+    // (zero accumulated drift on rotating ships), swept against static obstacles for safety.
+    let carried_transport_pose = state
+        .standing_on
+        .and_then(|tid| transports.curr_pose(tid).map(|pose| (tid, pose)));
+    if let Some((_, curr_pose)) = carried_transport_pose {
+        let carried_pos = curr_pose.transform_point(state.transport_local_pos);
+        let carry_delta = carried_pos - pos;
+        let carry_dist = carry_delta.length();
+        if carry_dist > 1e-5 {
+            if let Ok(dir) = Dir3::new(carry_delta / carry_dist) {
+                let static_only = world_static_filter();
+                if let Some(hit) = cast_capsule(
+                    spatial_query,
+                    capsule,
+                    pos,
+                    dir,
+                    carry_dist + SKIN_WIDTH,
+                    &static_only,
+                ) {
+                    let travel = (hit.distance - SKIN_WIDTH).max(0.0);
+                    pos += *dir * travel;
+                } else {
+                    pos = carried_pos;
+                }
+            }
+        } else {
+            pos = carried_pos;
+        }
+    }
 
     // 1. Ground check (skip sticking to ground when actively moving upward from a jump).
     let ground_hit = if vel.y <= 0.1 {
@@ -162,6 +228,20 @@ pub fn step_character_with_casting(
         vel.z = wish_horiz.z;
         if input.jump {
             vel.y = JUMP_VELOCITY;
+            // Inherit horizontal (and upward) deck velocity when jumping off a moving transport
+            // so jumping straight up on a cruising ship carries momentum naturally with the deck.
+            let jump_transport_pose = ground_hit
+                .and_then(|hit| transports.transport_for_entity(hit.entity))
+                .or(state.standing_on)
+                .and_then(|tid| transports.curr_pose(tid));
+            if let Some(tpose) = jump_transport_pose {
+                let deck_vel = tpose.velocity_at_world_point(pos);
+                vel.x += deck_vel.x;
+                vel.z += deck_vel.z;
+                if deck_vel.y > 0.0 {
+                    vel.y += deck_vel.y;
+                }
+            }
             grounded = false;
         } else {
             vel.y = 0.0;
@@ -195,9 +275,10 @@ pub fn step_character_with_casting(
         );
     }
 
-    // 5. Vertical movement (gravity / jumping) and ground snap on slopes.
+    // 5. Vertical movement (gravity / jumping) and ground snap on slopes/decks.
+    let mut support_entity: Option<Entity> = None;
     if grounded {
-        // Project onto descending slopes or terrain undulations within STEP_HEIGHT.
+        // Project onto descending slopes, steps, or transport decks within STEP_HEIGHT.
         let snap_origin = pos + Vec3::Y * SKIN_WIDTH;
         let snap_dist = SKIN_WIDTH + STEP_HEIGHT;
         if let Some(hit) = cast_capsule(
@@ -212,8 +293,9 @@ pub fn step_character_with_casting(
             pos.y = snap_origin.y - (hit.distance - SKIN_WIDTH).max(0.0);
             vel.y = 0.0;
             grounded = true;
+            support_entity = Some(hit.entity);
         } else {
-            // Walked off a ledge.
+            // Walked off a ledge or ship deck.
             grounded = false;
         }
     } else {
@@ -229,6 +311,7 @@ pub fn step_character_with_casting(
                 if dy < 0.0 && is_walkable_normal(hit.normal1) {
                     vel.y = 0.0;
                     grounded = true;
+                    support_entity = Some(hit.entity);
                 } else if dy > 0.0 {
                     vel.y = 0.0;
                 } else {
@@ -245,11 +328,32 @@ pub fn step_character_with_casting(
         }
     }
 
+    // 6. Compute transport-relative attachment for deterministic carry, rollback, and remote interp.
+    let standing_on = if grounded {
+        support_entity.and_then(|e| transports.transport_for_entity(e))
+    } else {
+        None
+    };
+
+    let (transport_local_pos, transport_local_yaw) = if let Some(tid) = standing_on
+        && let Some(curr_pose) = transports.curr_pose(tid)
+    {
+        (
+            curr_pose.inverse_transform_point(pos),
+            (input.yaw - curr_pose.yaw).rem_euclid(std::f32::consts::TAU),
+        )
+    } else {
+        (Vec3::ZERO, 0.0)
+    };
+
     CharacterState {
         position: pos,
         velocity: vel,
         yaw: input.yaw,
         grounded,
+        standing_on,
+        transport_local_pos,
+        transport_local_yaw,
     }
 }
 

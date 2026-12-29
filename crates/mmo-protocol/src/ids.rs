@@ -44,6 +44,7 @@ macro_rules! define_id {
 
 define_id!(EntityId, u64, "ent#");
 define_id!(ZoneId, u32, "zone#");
+define_id!(TransportId, u32, "tr#");
 define_id!(SessionId, u64, "sess#");
 define_id!(CharacterId, u64, "char#");
 define_id!(OwnershipEpoch, u64, "epoch#");

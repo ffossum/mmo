@@ -1,0 +1,365 @@
+// Zone 01: Starting Plaza, North Cave, Plaza Lift & Stormwind Sky-Ferry
+// Shared plain-text zone manifest loaded identically by `mmo-sim`, `mmo-server`, and `mmo-client` (ADR-021).
+ZoneManifest(
+    zone_id: 1,
+    name: "Elwynn Crossing",
+    terrain: ProceduralPoC(
+        seed: 1337,
+        size_x: 128.0,
+        size_z: 128.0,
+        subdivisions: 64,
+        spawn_ring_radius: 3.0,
+        spawn_ring_slots: 12,
+    ),
+    static_obstacles: [
+        // Tall blocking wall east of spawn (x = 8..10) to test wall stopping/sliding.
+        StaticObstacleManifest(
+            name: "EastBlockingWall",
+            center: (9.0, 2.0, 0.0),
+            half_extents: (1.0, 2.0, 4.0),
+            color_rgba: (0.62, 0.46, 0.34, 1.0),
+        ),
+        // Low walkable step west of spawn (height = 0.30m <= STEP_HEIGHT).
+        StaticObstacleManifest(
+            name: "WestLowStep",
+            center: (-6.0, 0.15, 0.0),
+            half_extents: (1.5, 0.15, 3.0),
+            color_rgba: (0.45, 0.50, 0.56, 1.0),
+        ),
+        // Decorative pillars framing the plaza.
+        StaticObstacleManifest(
+            name: "NorthPlazaPillar",
+            center: (0.0, 2.5, -10.0),
+            half_extents: (1.0, 2.5, 1.0),
+            color_rgba: (0.58, 0.56, 0.52, 1.0),
+        ),
+        StaticObstacleManifest(
+            name: "SouthwestPlazaPillar",
+            center: (-9.0, 2.0, 8.0),
+            half_extents: (1.2, 2.0, 1.2),
+            color_rgba: (0.54, 0.52, 0.49, 1.0),
+        ),
+        // Elevated Overlook Deck served by the Plaza Lift (flush top at y = 6.15m).
+        StaticObstacleManifest(
+            name: "SouthwestOverlookDeck",
+            center: (-8.4, 5.95, 8.5),
+            half_extents: (2.1, 0.20, 2.0),
+            color_rgba: (0.56, 0.53, 0.48, 1.0),
+        ),
+        // Support column extending from SouthwestPlazaPillar up to the Overlook Deck.
+        StaticObstacleManifest(
+            name: "OverlookSupportColumn",
+            center: (-9.0, 4.88, 8.0),
+            half_extents: (0.85, 0.88, 0.85),
+            color_rgba: (0.48, 0.46, 0.43, 1.0),
+        ),
+        // South Boarding Pier leading out from the plaza to the Stormwind Sky-Ferry dock (top y = 0.30m).
+        StaticObstacleManifest(
+            name: "SouthBoardingPier",
+            center: (-1.0, 0.15, 13.5),
+            half_extents: (2.2, 0.15, 2.5),
+            color_rgba: (0.46, 0.33, 0.21, 1.0),
+        ),
+    ],
+    static_props: [
+        StaticPropManifest(
+            name: "NorthCave",
+            visual_asset: "models/props/cave/cave.glb",
+            collision_asset: "models/props/cave/cave.col.glb",
+            position: (0.0, 0.0, -22.0),
+            yaw_deg: 0.0,
+        ),
+    ],
+    lights: [
+        // Warm interior torchlight inside the North Cave chamber.
+        ZoneLightManifest(
+            name: "NorthCaveInteriorLight",
+            position: (0.0, 3.2, -29.0),
+            color_rgb: (1.0, 0.84, 0.62),
+            intensity: 180000.0,
+            range: 24.0,
+            shadows: false,
+        ),
+        // Warm dock lantern at the South Boarding Pier.
+        ZoneLightManifest(
+            name: "SouthPierLantern",
+            position: (-3.0, 2.6, 15.6),
+            color_rgb: (1.0, 0.82, 0.52),
+            intensity: 95000.0,
+            range: 16.0,
+            shadows: false,
+        ),
+    ],
+    npcs: [
+        NpcSpawnManifest(
+            name: "Training Dummy",
+            archetype: "training_dummy",
+            faction: TrainingDummy,
+            color_rgba: (0.85, 0.72, 0.35, 1.0),
+            position: (-3.5, -6.5),
+            yaw_deg: 180.0,
+            max_hp: 600,
+            aggro_radius: 0.0,
+            leash_radius: 0.0,
+            attack_damage: 0,
+            attack_range: 0.0,
+            attack_interval_ticks: 60,
+            windup_ticks: 0,
+            telegraph: Circle(radius: 0.0),
+        ),
+        NpcSpawnManifest(
+            name: "Kobold Scout",
+            archetype: "hostile_npc",
+            faction: HostileNpc,
+            color_rgba: (0.82, 0.24, 0.20, 1.0),
+            position: (15.0, -10.0),
+            yaw_deg: 45.8,
+            max_hp: 90,
+            aggro_radius: 9.0,
+            leash_radius: 26.0,
+            attack_damage: 12,
+            attack_range: 3.3,
+            attack_interval_ticks: 66,
+            windup_ticks: 18,
+            telegraph: Cone(range: 3.8, half_angle_deg: 50.0),
+        ),
+        NpcSpawnManifest(
+            name: "Defias Bruiser",
+            archetype: "hostile_npc",
+            faction: HostileNpc,
+            color_rgba: (0.68, 0.16, 0.22, 1.0),
+            position: (-14.0, -13.0),
+            yaw_deg: -40.1,
+            max_hp: 120,
+            aggro_radius: 9.0,
+            leash_radius: 26.0,
+            attack_damage: 20,
+            attack_range: 3.0,
+            attack_interval_ticks: 84,
+            windup_ticks: 24,
+            telegraph: Circle(radius: 3.4),
+        ),
+        NpcSpawnManifest(
+            name: "Timber Wolf",
+            archetype: "hostile_npc",
+            faction: HostileNpc,
+            color_rgba: (0.58, 0.30, 0.22, 1.0),
+            position: (12.0, 13.0),
+            yaw_deg: 131.8,
+            max_hp: 85,
+            aggro_radius: 10.0,
+            leash_radius: 26.0,
+            attack_damage: 14,
+            attack_range: 3.4,
+            attack_interval_ticks: 62,
+            windup_ticks: 18,
+            telegraph: Cone(range: 3.9, half_angle_deg: 50.0),
+        ),
+        NpcSpawnManifest(
+            name: "Hill Marauder",
+            archetype: "hostile_npc",
+            faction: HostileNpc,
+            color_rgba: (0.76, 0.20, 0.32, 1.0),
+            position: (-16.0, 14.0),
+            yaw_deg: -137.5,
+            max_hp: 110,
+            aggro_radius: 9.0,
+            leash_radius: 26.0,
+            attack_damage: 18,
+            attack_range: 3.0,
+            attack_interval_ticks: 80,
+            windup_ticks: 24,
+            telegraph: Circle(radius: 3.3),
+        ),
+        // Hostile guardian patrolling inside the North Cave chamber.
+        NpcSpawnManifest(
+            name: "Cave Lurker",
+            archetype: "hostile_npc",
+            faction: HostileNpc,
+            color_rgba: (0.52, 0.22, 0.62, 1.0),
+            position: (0.0, -30.0),
+            y_override: 0.15,
+            yaw_deg: 180.0,
+            max_hp: 115,
+            aggro_radius: 8.5,
+            leash_radius: 22.0,
+            attack_damage: 16,
+            attack_range: 3.1,
+            attack_interval_ticks: 78,
+            windup_ticks: 22,
+            telegraph: Circle(radius: 3.1),
+        ),
+    ],
+    transports: [
+        // 1. Vertical Plaza Elevator rising from plaza level (top y = 0.15m) to Overlook Deck (top y = 6.15m).
+        TransportManifest(
+            id: 1,
+            name: "Plaza Lift",
+            geometry: CompoundBoxes(
+                parts: [
+                    TransportBoxPart(
+                        name: "LiftPlatformDeck",
+                        offset: (0.0, 0.0, 0.0),
+                        half_extents: (1.8, 0.15, 1.8),
+                        color_rgba: (0.52, 0.42, 0.28, 1.0),
+                    ),
+                    // Subtle brass corner posts for clear visual readability.
+                    TransportBoxPart(
+                        name: "LiftPostNE",
+                        offset: (1.6, 0.75, -1.6),
+                        half_extents: (0.12, 0.60, 0.12),
+                        color_rgba: (0.76, 0.62, 0.30, 1.0),
+                    ),
+                    TransportBoxPart(
+                        name: "LiftPostSE",
+                        offset: (1.6, 0.75, 1.6),
+                        half_extents: (0.12, 0.60, 0.12),
+                        color_rgba: (0.76, 0.62, 0.30, 1.0),
+                    ),
+                ],
+            ),
+            path: Elevator(
+                bottom: (-4.5, 0.0, 8.5),
+                top: (-4.5, 6.0, 8.5),
+                yaw_deg: 0.0,
+                travel_secs: 4.0,
+                dwell_bottom_secs: 3.5,
+                dwell_top_secs: 3.5,
+            ),
+        ),
+        // 2. Multi-deck WoW-style Sky-Ferry docking flush at SouthBoardingPier (top y = 0.30m)
+        //    and cruising a sweeping aerial loop over the southern hills.
+        TransportManifest(
+            id: 2,
+            name: "Stormwind Ferry",
+            geometry: CompoundBoxes(
+                parts: [
+                    // Main lower deck (top at local y = 0.0, width 6.4m, length 7.4m).
+                    TransportBoxPart(
+                        name: "ShipMainDeck",
+                        offset: (0.0, -0.25, 0.0),
+                        half_extents: (3.2, 0.25, 3.7),
+                        color_rgba: (0.50, 0.34, 0.20, 1.0),
+                    ),
+                    // Port & starboard gunwales (leave -Z bow open for smooth pier boarding).
+                    TransportBoxPart(
+                        name: "ShipPortRail",
+                        offset: (-3.05, 0.45, 0.4),
+                        half_extents: (0.15, 0.45, 3.3),
+                        color_rgba: (0.36, 0.24, 0.14, 1.0),
+                    ),
+                    TransportBoxPart(
+                        name: "ShipStarboardRail",
+                        offset: (3.05, 0.45, 0.4),
+                        half_extents: (0.15, 0.45, 3.3),
+                        color_rgba: (0.36, 0.24, 0.14, 1.0),
+                    ),
+                    TransportBoxPart(
+                        name: "ShipSternWall",
+                        offset: (0.0, 1.25, 3.55),
+                        half_extents: (3.2, 1.25, 0.15),
+                        color_rgba: (0.38, 0.25, 0.15, 1.0),
+                    ),
+                    // Walkable stairs on the starboard side rising from lower deck (y=0) to upper helm deck (y=2.45m).
+                    TransportBoxPart(
+                        name: "ShipStair1",
+                        offset: (2.15, 0.18, -0.3),
+                        half_extents: (0.75, 0.18, 0.30),
+                        color_rgba: (0.58, 0.42, 0.26, 1.0),
+                    ),
+                    TransportBoxPart(
+                        name: "ShipStair2",
+                        offset: (2.15, 0.35, 0.15),
+                        half_extents: (0.75, 0.35, 0.30),
+                        color_rgba: (0.58, 0.42, 0.26, 1.0),
+                    ),
+                    TransportBoxPart(
+                        name: "ShipStair3",
+                        offset: (2.15, 0.53, 0.60),
+                        half_extents: (0.75, 0.53, 0.30),
+                        color_rgba: (0.58, 0.42, 0.26, 1.0),
+                    ),
+                    TransportBoxPart(
+                        name: "ShipStair4",
+                        offset: (2.15, 0.70, 1.05),
+                        half_extents: (0.75, 0.70, 0.30),
+                        color_rgba: (0.58, 0.42, 0.26, 1.0),
+                    ),
+                    TransportBoxPart(
+                        name: "ShipStair5",
+                        offset: (2.15, 0.88, 1.50),
+                        half_extents: (0.75, 0.88, 0.30),
+                        color_rgba: (0.58, 0.42, 0.26, 1.0),
+                    ),
+                    TransportBoxPart(
+                        name: "ShipStair6",
+                        offset: (2.15, 1.05, 1.95),
+                        half_extents: (0.75, 1.05, 0.30),
+                        color_rgba: (0.58, 0.42, 0.26, 1.0),
+                    ),
+                    TransportBoxPart(
+                        name: "ShipStair7",
+                        offset: (2.15, 1.22, 2.40),
+                        half_extents: (0.75, 1.22, 0.30),
+                        color_rgba: (0.58, 0.42, 0.26, 1.0),
+                    ),
+                    // Upper Helm Deck & Canopy Roof (top y = 2.60m, underside y = 2.30m -> walkable below & above!).
+                    TransportBoxPart(
+                        name: "ShipUpperHelmDeck",
+                        offset: (-0.8, 2.45, 2.15),
+                        half_extents: (2.2, 0.15, 1.35),
+                        color_rgba: (0.54, 0.38, 0.23, 1.0),
+                        cutaway_roof: true,
+                    ),
+                    // Decorative visual-only mast & sail (non-solid so players never snag on deck center).
+                    TransportBoxPart(
+                        name: "ShipMast",
+                        offset: (-1.2, 3.4, -1.0),
+                        half_extents: (0.14, 3.4, 0.14),
+                        color_rgba: (0.34, 0.22, 0.13, 1.0),
+                        solid: false,
+                    ),
+                    TransportBoxPart(
+                        name: "ShipSail",
+                        offset: (-1.2, 4.6, -0.7),
+                        half_extents: (2.1, 1.5, 0.06),
+                        color_rgba: (0.92, 0.88, 0.78, 1.0),
+                        solid: false,
+                    ),
+                ],
+            ),
+            path: WaypointLoop(
+                waypoints: [
+                    // Docked flush at SouthBoardingPier (bow at z = 19.75 - 3.7 = 16.05m, deck top y = 0.30m).
+                    TransportWaypoint(
+                        position: (-1.0, 0.30, 19.75),
+                        yaw_deg: 0.0,
+                        travel_secs: 6.5,
+                        dwell_secs: 6.0,
+                    ),
+                    // Ascend & cruise southeast over the meadow.
+                    TransportWaypoint(
+                        position: (20.0, 6.8, 28.0),
+                        yaw_deg: 70.0,
+                        travel_secs: 6.5,
+                        dwell_secs: 0.0,
+                    ),
+                    // Broad scenic turn over the far south hills.
+                    TransportWaypoint(
+                        position: (0.0, 7.2, 38.0),
+                        yaw_deg: 180.0,
+                        travel_secs: 6.5,
+                        dwell_secs: 0.0,
+                    ),
+                    // Return approach from the southwest back to the South Boarding Pier.
+                    TransportWaypoint(
+                        position: (-20.0, 6.2, 28.0),
+                        yaw_deg: 290.0,
+                        travel_secs: 6.5,
+                        dwell_secs: 0.0,
+                    ),
+                ],
+            ),
+        ),
+    ],
+)

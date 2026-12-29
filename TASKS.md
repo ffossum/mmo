@@ -1,32 +1,25 @@
 # TASKS.md — Active Phase State
 
 ## Current Focus
-**Active Phase:** Phase 5 — Data-Driven Zone Manifests & Moving Platforms (Elevators & Ships) (see [PLAN.md](./PLAN.md))
+**Active Phase:** Phase 6 — Headless 3D NavMesh Pathfinding & NPC Navigation (see [PLAN.md](./PLAN.md))
 
 ## Checklist
 
-### 1. Data-Driven Zone Manifests (`assets/zones/`, `crates/mmo-sim`, `crates/mmo-server`, `crates/mmo-client`)
-- [ ] Investigate manifest format (`.ron` vs. `.toml`) and define shared plain-text zone manifest schema (terrain mode, static `.glb`/`.col.glb` props, client lights, NPC spawns, moving platform routes)
-- [ ] Migrate PoC zone layout (North Cave prop, plaza obstacles, interior light, NPC spawn table) out of hardcoded Rust into `assets/zones/zone_01/` loaded identically by `mmo-sim`, `mmo-server`, and `mmo-client`
+### 1. Headless 3D NavMesh Architecture & Crate Evaluation (`crates/mmo-server`, `crates/mmo-sim`)
+- [ ] Evaluate pure-Rust headless 3D NavMesh crates compatible with Bevy `0.20` + `avian3d 0.8` (zero `bevy_render` / `bevy_winit` / `bevy_gltf` deps) and record the choice in `DECISION_LOG.md`
+- [ ] Extract unified static collision triangle soup from `ZoneManifest` (`WorldTerrainConfig` heightfield + `static_obstacles` + `.col.glb` `static_props`, explicitly excluding `GameLayer::MovingPlatform`) and build/load the headless 3D NavMesh at zone startup
 
-### 2. Tick-Deterministic Moving Platforms & Transport-Relative Protocol (`crates/mmo-protocol`, `crates/mmo-sim`)
-- [ ] Design `TransportId` and tick-deterministic kinematic path evaluation (`(TransportId, SimTick) -> Transform`) supporting cyclic vertical elevators/lifts and multi-waypoint looping ships (with dock dwell pauses)
-- [ ] Extend `CharacterState` and `lerp_character_state` in `mmo-protocol` with transport-relative coordinates (`standing_on: Option<TransportId>` + local position/yaw) so remote interpolation and CSP rollbacks stay rock-solid on moving decks under latency
-- [ ] Update `step_character` in `mmo-sim` for kinematic platform carry, boarding/disembarking transitions, jumping off moving platforms, and disabling idle-sleep while standing on a moving platform
+### 2. Multi-Waypoint 3D NPC Pathfinding & Evade Routing (`crates/mmo-server/src/npcs.rs`)
+- [ ] Replace straight-line NPC chase and evade steering with 3D NavMesh pathfinding (`find_path` + throttled repathing + waypoint following) that routes cleanly around plaza walls, pillars, and through the North Cave entrance
+- [ ] Add reliable unreachable-target detection (e.g., player standing on cave roof, Overlook Deck, or aboard a moving transport) with clean evade-home fallback
 
-### 3. Client Visuals, Aiming & Demo Transports (`crates/mmo-client`, `crates/mmo-server`)
-- [ ] Render moving platform visuals (geometric PoC or prepared `.glb` + `.col.glb` elevator & ship) synchronized to deterministic sim ticks with smooth `overstep_fraction` frame interpolation
-- [ ] Verify camera tracking, high-angle cursor raycasting, ground AoE clamping, and projectile/combat interactions while riding moving elevators and ships
-
-### 4. Phase 5 Verification & Tests
-- [ ] Add `mmo-sim` tests covering deterministic platform pose evaluation, riding carry, boarding/disembarking, jumping off moving platforms, and multi-deck collision
-- [ ] Add `mmo-server` `LinkConditioner` integration test verifying two clients riding a moving ship converge cleanly without deck sliding or rubberbanding
-- [ ] Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `cargo tree -p mmo-server` headless check
-- [ ] Run live 2-client localhost smoke test riding both an elevator and a moving ship together
+### 3. Phase 6 Verification & Tests
+- [ ] Add automated headless navigation tests verifying NavMesh generation from `zone_01/zone.ron`, NPC chasing around plaza obstacles, routing into/out of the North Cave, unreachable-target evade fallback, and clean pathing home
+- [ ] Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `--no-default-features` builds, and `cargo tree -p mmo-server` headless check
 
 ## Blockers / Open Questions
-- Investigate exact zone manifest format (`.ron` vs. `.toml`) and transport-relative `CharacterState` rollback epsilon when Phase 5 starts.
+- Evaluate headless 3D NavMesh crate options (e.g., `rerecast` / `landmass` / `polyanya` / `oxidized_navigation` compatibility with Bevy `0.20` without render deps) when Phase 6 starts.
 
 ## Last Session Summary
-- Closed **Phase 4** in `PLAN.md` after completing `dev-auth` key gating (`mmo_protocol::dev_auth::DEV_PRIVATE_KEY` + `MMO_NETCODE_KEY_HEX`), `CharacterId`-keyed `InMemoryCharacterRegistry` with monotonic `OwnershipEpoch` fencing, NPC leash/evade/respawn and reconnect integration tests (**35/35 workspace tests passing**), and live 2-client smoke verification.
-- Reset `TASKS.md` for **Phase 5 — Data-Driven Zone Manifests & Moving Platforms (Elevators & Ships)**.
+- Closed **Phase 5** in `PLAN.md` after evaluating BSN vs. `.ron`/`.toml` (ADR-021), migrating Zone 01 into `assets/zones/zone_01/zone.ron`, implementing tick-deterministic moving platforms (`Plaza Lift` + multi-deck `Stormwind Ferry`) with transport-relative `CharacterState`/rollback/interpolation and deck-locked client visuals, tightening safe-logout fallback to static grounded positions only (`!state.grounded || state.standing_on.is_some()`), and verifying **45/45 workspace tests** + live 2-client smoke test.
+- Reset `TASKS.md` for **Phase 6 — Headless 3D NavMesh Pathfinding & NPC Navigation**.

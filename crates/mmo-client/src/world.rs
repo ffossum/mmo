@@ -2,7 +2,9 @@ use bevy::asset::RenderAssetUsages;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use mmo_protocol::CharacterState;
-use mmo_sim::{SpatialQuery, WorldTerrainConfig, world_static_filter};
+use mmo_sim::{
+    SpatialQuery, TerrainManifest, WorldTerrainConfig, ZoneManifest, world_solid_filter,
+};
 
 use crate::net::LocalPlayerEntity;
 
@@ -27,7 +29,7 @@ impl Plugin for WorldRenderPlugin {
             .add_systems(Startup, spawn_world_visuals)
             .add_systems(
                 Update,
-                (detect_player_under_roof, update_cave_roof_cutaway).chain(),
+                (detect_player_under_roof, update_roof_cutaway).chain(),
             );
     }
 }
@@ -121,6 +123,7 @@ fn terrain_vertex_color(x: f32, y: f32, z: f32, normal: Vec3) -> [f32; 4] {
 fn spawn_world_visuals(
     mut commands: Commands,
     config: Res<WorldTerrainConfig>,
+    manifest: Res<ZoneManifest>,
     asset_server: Res<AssetServer>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -135,76 +138,87 @@ fn spawn_world_visuals(
         Transform::from_xyz(35.0, 55.0, 25.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
 
-    // Procedural terrain mesh.
-    let terrain_mesh = meshes.add(build_terrain_mesh(&config));
-    let terrain_mat = materials.add(StandardMaterial {
-        base_color: Color::WHITE,
-        perceptual_roughness: 0.92,
-        reflectance: 0.1,
-        ..default()
-    });
-    commands.spawn((
-        Name::new("TerrainVisual"),
-        Mesh3d(terrain_mesh),
-        MeshMaterial3d(terrain_mat),
-        Transform::default(),
-    ));
+    // Terrain visual matching `ZoneManifest::terrain` (procedural heightfield or `.glb` landscape).
+    match &manifest.terrain {
+        TerrainManifest::ProceduralPoC { .. } => {
+            let terrain_mesh = meshes.add(build_terrain_mesh(&config));
+            let terrain_mat = materials.add(StandardMaterial {
+                base_color: Color::WHITE,
+                perceptual_roughness: 0.92,
+                reflectance: 0.1,
+                ..default()
+            });
+            commands.spawn((
+                Name::new("TerrainVisual"),
+                Mesh3d(terrain_mesh),
+                MeshMaterial3d(terrain_mat),
+                Transform::default(),
+            ));
+        }
+        TerrainManifest::TrimeshOnly { visual_assets, .. } => {
+            for (idx, visual_asset) in visual_assets.iter().enumerate() {
+                let scene_handle =
+                    asset_server.load(GltfAssetLabel::Scene(0).from_asset(visual_asset.clone()));
+                commands.spawn((
+                    Name::new(format!("TerrainMeshVisual-{idx}")),
+                    WorldAssetRoot(scene_handle),
+                    Transform::default(),
+                ));
+            }
+        }
+    }
 
-    // Geometric obstacles matching `WorldTerrainConfig::static_obstacles()`.
-    let obstacle_colors = [
-        Color::srgb(0.62, 0.46, 0.34), // Blocking wall (warm sandstone)
-        Color::srgb(0.45, 0.50, 0.56), // Walkable low step (slate)
-        Color::srgb(0.58, 0.56, 0.52), // Pillar 1 (granite)
-        Color::srgb(0.54, 0.52, 0.49), // Pillar 2 (granite)
-    ];
-
-    for (idx, obstacle) in config.static_obstacles().into_iter().enumerate() {
-        let color = obstacle_colors[idx % obstacle_colors.len()];
+    // Geometric obstacles from `ZoneManifest::static_obstacles`.
+    for obstacle in &manifest.static_obstacles {
+        let [r, g, b, a] = obstacle.color_rgba;
         let mesh = meshes.add(Cuboid::new(
-            obstacle.half_extents.x * 2.0,
-            obstacle.half_extents.y * 2.0,
-            obstacle.half_extents.z * 2.0,
+            obstacle.half_extents[0] * 2.0,
+            obstacle.half_extents[1] * 2.0,
+            obstacle.half_extents[2] * 2.0,
         ));
         let mat = materials.add(StandardMaterial {
-            base_color: color,
+            base_color: Color::srgba(r, g, b, a),
             perceptual_roughness: 0.8,
             ..default()
         });
         commands.spawn((
-            Name::new(format!("ObstacleVisual-{idx}")),
+            Name::new(obstacle.name.clone()),
             Mesh3d(mesh),
             MeshMaterial3d(mat),
-            Transform::from_translation(obstacle.center),
+            Transform::from_translation(Vec3::from_array(obstacle.center)),
         ));
     }
 
     // Prepared 3D `.glb` static props placed identically to `mmo-sim`'s `.col.glb` colliders.
-    for prop in config.static_props() {
+    for prop in &manifest.static_props {
         let scene_handle =
-            asset_server.load(GltfAssetLabel::Scene(0).from_asset(prop.visual_asset));
+            asset_server.load(GltfAssetLabel::Scene(0).from_asset(prop.visual_asset.clone()));
         commands.spawn((
-            Name::new(prop.name),
+            Name::new(prop.name.clone()),
             WorldAssetRoot(scene_handle),
-            Transform::from_translation(prop.position)
-                .with_rotation(Quat::from_rotation_y(prop.yaw)),
+            Transform::from_translation(prop.position_vec3())
+                .with_rotation(Quat::from_rotation_y(prop.yaw_rad())),
         ));
     }
 
-    // Warm interior torchlight inside the North Cave chamber so interior geometry & combat stay legible.
-    commands.spawn((
-        Name::new("NorthCaveInteriorLight"),
-        PointLight {
-            color: Color::srgb(1.0, 0.84, 0.62),
-            intensity: 180_000.0,
-            range: 24.0,
-            shadow_maps_enabled: false,
-            ..default()
-        },
-        Transform::from_xyz(0.0, 3.2, -29.0),
-    ));
+    // Client-only zone lights from `ZoneManifest::lights`.
+    for light in &manifest.lights {
+        let [r, g, b] = light.color_rgb;
+        commands.spawn((
+            Name::new(light.name.clone()),
+            PointLight {
+                color: Color::srgb(r, g, b),
+                intensity: light.intensity,
+                range: light.range,
+                shadow_maps_enabled: light.shadows,
+                ..default()
+            },
+            Transform::from_translation(Vec3::from_array(light.position)),
+        ));
+    }
 }
 
-/// Casts an upward ray from the local player's head to detect overhead cave ceilings/roofs.
+/// Casts an upward ray from the local player's head to detect overhead cave ceilings or ship decks.
 fn detect_player_under_roof(
     spatial_query: SpatialQuery,
     local_player: Res<LocalPlayerEntity>,
@@ -221,26 +235,48 @@ fn detect_player_under_roof(
     };
 
     let head = pos + Vec3::Y * 0.9;
-    let filter = world_static_filter();
+    let filter = world_solid_filter();
     under_roof.0 = spatial_query
         .cast_ray(head, Dir3::Y, 8.0, true, &filter)
         .map(|hit| head.y + hit.distance);
 }
 
-/// Automatically hides `CaveRoof` scene nodes while the player stands under an overhead ceiling so
-/// the high-angle camera sees cleanly into the cave, and restores them outside or on the rooftop.
-fn update_cave_roof_cutaway(
+/// Automatically hides `CaveRoof` (when under a cave ceiling) or `DeckRoof` (when on a transport
+/// lower deck underneath an upper canopy) so the high-angle camera sees cleanly inside.
+fn update_roof_cutaway(
     under_roof: Res<PlayerUnderRoof>,
+    local_player: Res<LocalPlayerEntity>,
+    states: Query<&CharacterState>,
     mut roofs: Query<(&Name, &mut Visibility)>,
 ) {
-    let target_vis = if under_roof.0.is_some() {
-        Visibility::Hidden
-    } else {
-        Visibility::Inherited
-    };
+    let on_transport = local_player
+        .0
+        .and_then(|e| states.get(e).ok())
+        .is_some_and(|s| s.standing_on.is_some());
+
+    let hide_cave = under_roof.0.is_some() && !on_transport;
+    let hide_deck = under_roof.0.is_some() && on_transport;
+
     for (name, mut vis) in &mut roofs {
-        if name.as_str() == "CaveRoof" && *vis != target_vis {
-            *vis = target_vis;
+        let target = match name.as_str() {
+            "CaveRoof" => {
+                if hide_cave {
+                    Visibility::Hidden
+                } else {
+                    Visibility::Inherited
+                }
+            }
+            "DeckRoof" => {
+                if hide_deck {
+                    Visibility::Hidden
+                } else {
+                    Visibility::Inherited
+                }
+            }
+            _ => continue,
+        };
+        if *vis != target {
+            *vis = target;
         }
     }
 }

@@ -3,7 +3,7 @@ use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
 use mmo_sim::WorldTerrainConfig;
 
-use crate::characters::CharacterVisual;
+use crate::characters::{CharacterVisual, CharacterVisualSet};
 
 const MOUSE_SENSITIVITY: f32 = 0.0052;
 const ZOOM_SPEED: f32 = 1.6;
@@ -56,7 +56,9 @@ impl Plugin for OrbitCameraPlugin {
             Update,
             (
                 update_orbit_controls.in_set(CameraControlSet),
-                position_orbit_camera.after(CameraControlSet),
+                position_orbit_camera
+                    .after(CameraControlSet)
+                    .after(CharacterVisualSet),
             ),
         );
     }

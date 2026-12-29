@@ -6,6 +6,8 @@ use crate::mesh_collider::{
     spawn_trimesh_collider_at,
 };
 use crate::movement::GameLayer;
+use crate::transport::{ActiveTransports, spawn_zone_transports};
+use crate::zone_manifest::{TerrainManifest, ZoneManifest};
 
 pub const DEFAULT_WORLD_SEED: u64 = 1337;
 pub const SPAWN_RING_SLOTS: usize = 12;
@@ -20,13 +22,13 @@ pub struct StaticObstacle {
 
 /// Prepared static 3D prop (visual `.glb` + headless `.col.glb`) placed identically in `mmo-sim`
 /// and `mmo-client`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct StaticPropPlacement {
-    pub name: &'static str,
+    pub name: String,
     /// Asset path relative to `assets/` for client visual `.glb`.
-    pub visual_asset: &'static str,
+    pub visual_asset: String,
     /// Asset path relative to `assets/` for shared `mmo-sim` collision `.col.glb`.
-    pub collision_asset: &'static str,
+    pub collision_asset: String,
     pub position: Vec3,
     pub yaw: f32,
 }
@@ -39,6 +41,8 @@ pub struct WorldTerrainConfig {
     pub size_z: f32,
     pub subdivisions_x: usize,
     pub subdivisions_z: usize,
+    pub spawn_ring_radius: f32,
+    pub spawn_ring_slots: usize,
 }
 
 impl WorldTerrainConfig {
@@ -50,6 +54,8 @@ impl WorldTerrainConfig {
             size_z: 128.0,
             subdivisions_x: 64,
             subdivisions_z: 64,
+            spawn_ring_radius: SPAWN_RING_RADIUS,
+            spawn_ring_slots: SPAWN_RING_SLOTS,
         }
     }
 
@@ -127,49 +133,42 @@ impl WorldTerrainConfig {
     /// spawn ring inside the flat central plaza (`r = 3.0m`, well clear of all static obstacles).
     #[must_use]
     pub fn spawn_point_for_slot(&self, slot: usize) -> Vec3 {
-        let angle =
-            (slot % SPAWN_RING_SLOTS) as f32 * (std::f32::consts::TAU / SPAWN_RING_SLOTS as f32);
-        let x = SPAWN_RING_RADIUS * angle.cos();
-        let z = SPAWN_RING_RADIUS * angle.sin();
+        let slots = self.spawn_ring_slots.max(1);
+        let angle = (slot % slots) as f32 * (std::f32::consts::TAU / slots as f32);
+        let x = self.spawn_ring_radius * angle.cos();
+        let z = self.spawn_ring_radius * angle.sin();
         Vec3::new(x, self.sample_height(x, z), z)
     }
 
-    /// Deterministic simple geometric obstacles around the central plaza.
+    /// Static geometric obstacles declared in the default zone manifest (`assets/zones/zone_01/zone.ron`).
     #[must_use]
     pub fn static_obstacles(&self) -> Vec<StaticObstacle> {
-        vec![
-            // Tall blocking wall east of spawn (x = 8..10) to test wall stopping/sliding
-            StaticObstacle {
-                center: Vec3::new(9.0, 2.0, 0.0),
-                half_extents: Vec3::new(1.0, 2.0, 4.0),
-            },
-            // Low walkable step west of spawn (height = 0.30m <= STEP_HEIGHT)
-            StaticObstacle {
-                center: Vec3::new(-6.0, 0.15, 0.0),
-                half_extents: Vec3::new(1.5, 0.15, 3.0),
-            },
-            // Decorative pillars framing the plaza
-            StaticObstacle {
-                center: Vec3::new(0.0, 2.5, -10.0),
-                half_extents: Vec3::new(1.0, 2.5, 1.0),
-            },
-            StaticObstacle {
-                center: Vec3::new(-9.0, 2.0, 8.0),
-                half_extents: Vec3::new(1.2, 2.0, 1.2),
-            },
-        ]
+        ZoneManifest::load_default_zone()
+            .expect("default zone manifest must load")
+            .static_obstacles
+            .into_iter()
+            .map(|o| StaticObstacle {
+                center: Vec3::from_array(o.center),
+                half_extents: Vec3::from_array(o.half_extents),
+            })
+            .collect()
     }
 
-    /// Prepared static `.glb` / `.col.glb` props placed deterministically in the PoC zone.
+    /// Prepared static `.glb` / `.col.glb` props declared in the default zone manifest.
     #[must_use]
     pub fn static_props(&self) -> Vec<StaticPropPlacement> {
-        vec![StaticPropPlacement {
-            name: "NorthCave",
-            visual_asset: "models/props/cave/cave.glb",
-            collision_asset: "models/props/cave/cave.col.glb",
-            position: Vec3::new(0.0, 0.0, -22.0),
-            yaw: 0.0,
-        }]
+        ZoneManifest::load_default_zone()
+            .expect("default zone manifest must load")
+            .static_props
+            .into_iter()
+            .map(|p| StaticPropPlacement {
+                name: p.name,
+                visual_asset: p.visual_asset,
+                collision_asset: p.collision_asset,
+                position: Vec3::from_array(p.position),
+                yaw: p.yaw_deg.to_radians(),
+            })
+            .collect()
     }
 }
 
@@ -181,17 +180,17 @@ impl Default for WorldTerrainConfig {
 
 /// Configures what static world collision geometry `MmoSimPlugin` spawns at startup.
 ///
-/// Defaults to the procedural PoC heightfield + obstacles when not inserted, while allowing any
-/// zone to add `.col.glb` caves/props or run **100% pure static triangle meshes** with no
-/// heightfield at all (ADR-016, ADR-019).
+/// Defaults to loading the active `ZoneManifest` (terrain + obstacles + `.col.glb` props +
+/// moving transports), while allowing unit tests to append extra `.col.glb` static meshes or run
+/// **100% pure static triangle meshes** with no heightfield at all (ADR-016, ADR-019).
 #[derive(Resource, Debug, Default, Clone)]
 pub enum WorldGeometrySource {
-    /// Procedural PoC heightfield + static cuboid obstacles (default).
+    /// Load geometry and transports directly from the active `ZoneManifest` (default).
     #[default]
     ProceduralPoC,
-    /// Procedural PoC heightfield/obstacles plus additional `.col.glb` static meshes (caves/props).
+    /// Load the active `ZoneManifest` plus additional `.col.glb` static meshes (caves/props).
     ProceduralWithMeshes(Vec<StaticCollisionMesh>),
-    /// Pure static triangle-mesh landscape(s) loaded from `.col.glb` — zero heightfield.
+    /// Pure static triangle-mesh landscape(s) loaded from `.col.glb` — zero heightfield or manifest transports.
     TrimeshOnly(Vec<StaticCollisionMesh>),
 }
 
@@ -204,66 +203,98 @@ pub struct WorldObstacle;
 pub fn spawn_world_geometry(
     mut commands: Commands,
     config: Res<WorldTerrainConfig>,
+    manifest: Res<ZoneManifest>,
     source: Option<Res<WorldGeometrySource>>,
+    mut active_transports: ResMut<ActiveTransports>,
 ) {
-    let spawn_procedural = |commands: &mut Commands| {
-        let heights = config.build_height_grid();
-        let scale = Vec3::new(config.size_x, 1.0, config.size_z);
-        let terrain_collider = Collider::heightfield(heights, scale);
+    let spawn_from_manifest =
+        |commands: &mut Commands, active_transports: &mut ActiveTransports| {
+            match &manifest.terrain {
+                TerrainManifest::ProceduralPoC { .. } => {
+                    let heights = config.build_height_grid();
+                    let scale = Vec3::new(config.size_x, 1.0, config.size_z);
+                    let terrain_collider = Collider::heightfield(heights, scale);
 
-        commands.spawn((
-            WorldTerrain,
-            RigidBody::Static,
-            terrain_collider,
-            CollisionLayers::new(GameLayer::WorldStatic, LayerMask::ALL),
-            Transform::default(),
-        ));
+                    commands.spawn((
+                        WorldTerrain,
+                        RigidBody::Static,
+                        terrain_collider,
+                        CollisionLayers::new(GameLayer::WorldStatic, LayerMask::ALL),
+                        Transform::default(),
+                    ));
+                }
+                TerrainManifest::TrimeshOnly {
+                    collision_assets, ..
+                } => {
+                    for asset in collision_assets {
+                        let col_path = resolve_asset_path(asset);
+                        let mesh = load_glb_collision_mesh(&col_path).unwrap_or_else(|err| {
+                            panic!(
+                                "failed to load terrain collision mesh '{}' ({}): {err}",
+                                asset,
+                                col_path.display()
+                            )
+                        });
+                        spawn_trimesh_collider(commands, &mesh).unwrap_or_else(|err| {
+                            panic!(
+                                "failed to build terrain trimesh collider '{}': {err}",
+                                asset
+                            )
+                        });
+                    }
+                }
+            }
 
-        for obstacle in config.static_obstacles() {
-            commands.spawn((
-                WorldObstacle,
-                RigidBody::Static,
-                Collider::cuboid(
-                    obstacle.half_extents.x * 2.0,
-                    obstacle.half_extents.y * 2.0,
-                    obstacle.half_extents.z * 2.0,
-                ),
-                CollisionLayers::new(GameLayer::WorldStatic, LayerMask::ALL),
-                Transform::from_translation(obstacle.center),
-            ));
-        }
+            for obstacle in &manifest.static_obstacles {
+                commands.spawn((
+                    WorldObstacle,
+                    RigidBody::Static,
+                    Collider::cuboid(
+                        obstacle.half_extents[0] * 2.0,
+                        obstacle.half_extents[1] * 2.0,
+                        obstacle.half_extents[2] * 2.0,
+                    ),
+                    CollisionLayers::new(GameLayer::WorldStatic, LayerMask::ALL),
+                    Transform::from_translation(Vec3::from_array(obstacle.center)),
+                ));
+            }
 
-        for prop in config.static_props() {
-            let col_path = resolve_asset_path(prop.collision_asset);
-            let mesh = load_glb_collision_mesh(&col_path).unwrap_or_else(|err| {
-                panic!(
-                    "failed to load collision mesh '{}' for prop '{}' ({}): {err}",
-                    prop.collision_asset,
-                    prop.name,
-                    col_path.display()
-                )
-            });
-            let transform = Transform::from_translation(prop.position)
-                .with_rotation(Quat::from_rotation_y(prop.yaw));
-            spawn_trimesh_collider_at(commands, &mesh, transform).unwrap_or_else(|err| {
-                panic!(
-                    "failed to build trimesh collider for prop '{}': {err}",
-                    prop.name
-                )
-            });
-        }
-    };
+            for prop in &manifest.static_props {
+                let col_path = resolve_asset_path(&prop.collision_asset);
+                let mesh = load_glb_collision_mesh(&col_path).unwrap_or_else(|err| {
+                    panic!(
+                        "failed to load collision mesh '{}' for prop '{}' ({}): {err}",
+                        prop.collision_asset,
+                        prop.name,
+                        col_path.display()
+                    )
+                });
+                let transform = Transform::from_translation(prop.position_vec3())
+                    .with_rotation(Quat::from_rotation_y(prop.yaw_rad()));
+                spawn_trimesh_collider_at(commands, &mesh, transform).unwrap_or_else(|err| {
+                    panic!(
+                        "failed to build trimesh collider for prop '{}': {err}",
+                        prop.name
+                    )
+                });
+            }
+
+            spawn_zone_transports(commands, &manifest, active_transports);
+        };
 
     match source.as_deref() {
-        None | Some(WorldGeometrySource::ProceduralPoC) => spawn_procedural(&mut commands),
+        None | Some(WorldGeometrySource::ProceduralPoC) => {
+            spawn_from_manifest(&mut commands, &mut active_transports);
+        }
         Some(WorldGeometrySource::ProceduralWithMeshes(meshes)) => {
-            spawn_procedural(&mut commands);
+            spawn_from_manifest(&mut commands, &mut active_transports);
             for mesh in meshes {
                 spawn_trimesh_collider(&mut commands, mesh)
                     .expect("valid static collision mesh in ProceduralWithMeshes");
             }
         }
         Some(WorldGeometrySource::TrimeshOnly(meshes)) => {
+            active_transports.clear();
             for mesh in meshes {
                 spawn_trimesh_collider(&mut commands, mesh)
                     .expect("valid static collision mesh in TrimeshOnly");

@@ -11,10 +11,14 @@ use lightyear::prelude::*;
 use mmo_protocol::dev_auth::DEV_PRIVATE_KEY;
 use mmo_protocol::{
     CharacterState, ClientHello, ControlChannel, EntityId, InputCommand, MmoProtocolPlugin,
-    NetEntityId, PROTOCOL_ID, PROTOCOL_VERSION, PlayerAppearance, ServerWelcome, sim_tick_duration,
+    NetEntityId, PROTOCOL_ID, PROTOCOL_VERSION, PlayerAppearance, ServerWelcome, Tick, TransportId,
+    sim_tick_duration,
 };
 use mmo_server::{MmoServerConfig, MmoServerPlugin, ServerBoundAddr};
-use mmo_sim::{DEFAULT_WORLD_SEED, MmoSimPlugin, PendingInput, SimSet};
+use mmo_sim::{
+    ActiveTransports, DEFAULT_WORLD_SEED, MmoSimPlugin, PendingInput, SimPreSet, SimSet, SimTick,
+    SimTickDrivenExternally,
+};
 
 #[derive(Resource, Default)]
 struct TestDesiredInput(InputCommand);
@@ -75,6 +79,7 @@ fn build_headless_client(
                 world_seed: DEFAULT_WORLD_SEED,
             },
         ))
+        .insert_resource(SimTickDrivenExternally)
         .init_resource::<PredictionManager>()
         .init_resource::<TestDesiredInput>()
         .init_resource::<TestWelcome>()
@@ -133,13 +138,22 @@ fn build_headless_client(
         )
         .add_systems(
             FixedPreUpdate,
-            (|desired: Res<TestDesiredInput>,
-              mut q: Query<&mut ActionState<InputCommand>, With<InputMarker<InputCommand>>>| {
-                for mut action in &mut q {
-                    action.0 = desired.0;
-                }
-            })
-            .in_set(InputSystems::WriteClientInputs),
+            (
+                (|timeline: Res<LocalTimeline>, mut sim_tick: ResMut<SimTick>| {
+                    sim_tick.0 = Tick::new(u64::from(timeline.tick().0));
+                })
+                .in_set(SimPreSet::SyncTick),
+                (|desired: Res<TestDesiredInput>,
+                  mut q: Query<
+                    &mut ActionState<InputCommand>,
+                    With<InputMarker<InputCommand>>,
+                >| {
+                    for mut action in &mut q {
+                        action.0 = desired.0;
+                    }
+                })
+                .in_set(InputSystems::WriteClientInputs),
+            ),
         )
         .add_systems(
             FixedUpdate,
@@ -431,5 +445,227 @@ fn link_conditioner_prediction_convergence_and_forced_correction() {
         "client predicted position {:?} failed to reconcile forced server correction {:?}",
         client_after_override.position,
         server_after_override.position
+    );
+}
+
+#[test]
+fn two_clients_ride_moving_ship_under_link_conditioner_without_sliding() {
+    // Symmetric one-way conditioner: ~100ms RTT +/- 20ms jitter + ~5% round-trip loss.
+    let one_way = LinkConditionerConfig::default()
+        .with_incoming_latency(Duration::from_millis(50))
+        .with_incoming_jitter(Duration::from_millis(10))
+        .with_fixed_loss(0.025);
+
+    let (mut server, server_addr) = build_headless_server(Some(one_way.clone()));
+    let mut client1 = build_headless_client(server_addr, 101, "Varian", Some(one_way.clone()));
+    let mut client2 = build_headless_client(server_addr, 102, "Anduin", Some(one_way));
+
+    // Wait for both clients to connect, synchronize timelines, and see each other.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let (c1_id, c2_id) = loop {
+        server.update();
+        client1.update();
+        client2.update();
+
+        let w1 = client1.world().resource::<TestWelcome>().0.clone();
+        let w2 = client2.world().resource::<TestWelcome>().0.clone();
+        if let (Some(w1), Some(w2)) = (w1, w2) {
+            let p1 = client_predicted_state(&mut client1);
+            let p2 = client_predicted_state(&mut client2);
+            let r1_sees_2 = client_interpolated_state(&mut client1, w2.player_entity_id);
+            let r2_sees_1 = client_interpolated_state(&mut client2, w1.player_entity_id);
+            if p1.is_some() && p2.is_some() && r1_sees_2.is_some() && r2_sees_1.is_some() {
+                break (w1.player_entity_id, w2.player_entity_id);
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for two clients to connect under 100ms RTT"
+        );
+        std::thread::sleep(Duration::from_millis(8));
+    };
+
+    let ship_id = TransportId::new(2);
+
+    // Advance the server's timeline just past the 6s dock dwell so the Stormwind Ferry is actively
+    // departing and cruising/climbing/turning! Both clients automatically stay locked to the
+    // server's timeline once boarded. Wait — instead of jumping timelines mid-connection, place
+    // both players onto the docked Stormwind Ferry deck on the server and wait until it departs!
+    let ship_pose_0 = server
+        .world()
+        .resource::<ActiveTransports>()
+        .curr_pose(ship_id)
+        .expect("Stormwind Ferry active on server");
+    let c1_local = Vec3::new(
+        -1.0,
+        mmo_protocol::CHARACTER_HALF_HEIGHT + mmo_protocol::SKIN_WIDTH,
+        -1.0,
+    );
+    let c2_local = Vec3::new(
+        1.0,
+        mmo_protocol::CHARACTER_HALF_HEIGHT + mmo_protocol::SKIN_WIDTH,
+        -1.0,
+    );
+    {
+        let world = server.world_mut();
+        let mut q = world.query::<(&NetEntityId, &mut CharacterState, &mut Transform)>();
+        for (id, mut state, mut tf) in q.iter_mut(world) {
+            let local = if id.0 == c1_id {
+                Some(c1_local)
+            } else if id.0 == c2_id {
+                Some(c2_local)
+            } else {
+                None
+            };
+            if let Some(local_pos) = local {
+                let world_pos = ship_pose_0.transform_point(local_pos);
+                *state = CharacterState {
+                    position: world_pos,
+                    velocity: Vec3::ZERO,
+                    yaw: 0.0,
+                    grounded: true,
+                    standing_on: Some(ship_id),
+                    transport_local_pos: local_pos,
+                    transport_local_yaw: 0.0,
+                };
+                tf.translation = world_pos;
+            }
+        }
+    }
+
+    // Let forced board placement replicate and reconcile while docked.
+    step_apps_for(
+        &mut [&mut server, &mut client1, &mut client2],
+        Duration::from_millis(500),
+    );
+
+    let start_ship_pos = server
+        .world()
+        .resource::<ActiveTransports>()
+        .curr_pose(ship_id)
+        .unwrap()
+        .translation;
+
+    // Wait until the Stormwind Ferry departs its 6s dock dwell and cruises meaningfully in 3D
+    // (> 6m horizontally and > 1.5m vertically). While cruising, Client 2 walks across the deck!
+    let cruise_deadline = Instant::now() + Duration::from_secs(12);
+    let mut c2_walked = false;
+    loop {
+        server.update();
+        client1.update();
+        client2.update();
+
+        let curr_ship_pos = server
+            .world()
+            .resource::<ActiveTransports>()
+            .curr_pose(ship_id)
+            .unwrap()
+            .translation;
+        let ship_traveled = curr_ship_pos.distance(start_ship_pos);
+        if ship_traveled > 1.5 && !c2_walked {
+            // Walk left on deck for a short burst while the ship is cruising & turning.
+            client2.world_mut().resource_mut::<TestDesiredInput>().0 = InputCommand {
+                move_right: -0.6,
+                ..Default::default()
+            };
+            c2_walked = true;
+        }
+        if ship_traveled > 5.0 && c2_walked {
+            client2.world_mut().resource_mut::<TestDesiredInput>().0 = InputCommand::default();
+        }
+        if ship_traveled > 8.5 && (curr_ship_pos.y - start_ship_pos.y) > 2.0 {
+            break;
+        }
+        assert!(
+            Instant::now() < cruise_deadline,
+            "timed out waiting for Stormwind Ferry to depart and cruise (traveled={ship_traveled:.2}m)"
+        );
+        std::thread::sleep(Duration::from_millis(8));
+    }
+
+    // Keep riding smoothly while stopping input so delayed packets settle under 100ms RTT.
+    client2.world_mut().resource_mut::<TestDesiredInput>().0 = InputCommand::default();
+    step_apps_for(
+        &mut [&mut server, &mut client1, &mut client2],
+        Duration::from_millis(650),
+    );
+
+    let s1 = server_player_state(&mut server, c1_id).unwrap();
+    let s2 = server_player_state(&mut server, c2_id).unwrap();
+    let p1 = client_predicted_state(&mut client1).unwrap();
+    let p2 = client_predicted_state(&mut client2).unwrap();
+    let c1_remote_2 = client_interpolated_state(&mut client1, c2_id).unwrap();
+    let c2_remote_1 = client_interpolated_state(&mut client2, c1_id).unwrap();
+
+    // 1. Both players stayed firmly aboard the cruising ship on the authoritative server.
+    assert_eq!(
+        s1.standing_on,
+        Some(ship_id),
+        "server c1 fell off ship: {s1:?}"
+    );
+    assert_eq!(
+        s2.standing_on,
+        Some(ship_id),
+        "server c2 fell off ship: {s2:?}"
+    );
+    assert!(
+        s1.position.y > start_ship_pos.y + 2.0,
+        "server c1 should be riding high aboard the cruising ship, got {:?}",
+        s1.position
+    );
+
+    // 2. Local Predicted clients converge tightly in transport-local coordinates under 100ms RTT!
+    assert_eq!(
+        p1.standing_on,
+        Some(ship_id),
+        "predicted c1 detached: {p1:?}"
+    );
+    assert_eq!(
+        p2.standing_on,
+        Some(ship_id),
+        "predicted c2 detached: {p2:?}"
+    );
+    assert!(
+        p1.transport_local_pos.distance(s1.transport_local_pos) < 0.08,
+        "c1 predicted local {:?} diverged from server local {:?}",
+        p1.transport_local_pos,
+        s1.transport_local_pos
+    );
+    assert!(
+        p2.transport_local_pos.distance(s2.transport_local_pos) < 0.12,
+        "c2 predicted local {:?} diverged from server local {:?}",
+        p2.transport_local_pos,
+        s2.transport_local_pos
+    );
+
+    // 3. Remote Interpolated states preserve transport attachment AND deck-local coordinates
+    //    (zero deck sliding or stern lag under 100ms RTT + 5% packet loss!).
+    assert_eq!(
+        c1_remote_2.standing_on,
+        Some(ship_id),
+        "c1 remote view of c2 must stay attached to ship: {c1_remote_2:?}"
+    );
+    assert_eq!(
+        c2_remote_1.standing_on,
+        Some(ship_id),
+        "c2 remote view of c1 must stay attached to ship: {c2_remote_1:?}"
+    );
+    assert!(
+        c1_remote_2
+            .transport_local_pos
+            .distance(s2.transport_local_pos)
+            < 0.25,
+        "c1 remote local {:?} slid relative to server local {:?}",
+        c1_remote_2.transport_local_pos,
+        s2.transport_local_pos
+    );
+    assert!(
+        c2_remote_1
+            .transport_local_pos
+            .distance(s1.transport_local_pos)
+            < 0.08,
+        "c2 remote local {:?} slid relative to stationary server local {:?}",
+        c2_remote_1.transport_local_pos,
+        s1.transport_local_pos
     );
 }

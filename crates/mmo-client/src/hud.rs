@@ -1,6 +1,7 @@
 use bevy::prelude::*;
 use lightyear::prelude::{Connected, Disconnected, Interpolated, PingManager};
 use mmo_protocol::{CharacterState, Faction, PlayerAppearance, UnitFaction};
+use mmo_sim::ZoneManifest;
 
 use crate::net::{ClientConnectionEntity, LocalPlayerEntity, ReceivedWelcome};
 
@@ -93,6 +94,7 @@ type ConnectionHudItem<'a> = (
 #[allow(clippy::too_many_arguments)]
 fn update_debug_hud_text(
     hud_state: Res<DebugHudState>,
+    manifest: Res<ZoneManifest>,
     welcome: Res<ReceivedWelcome>,
     local_player: Res<LocalPlayerEntity>,
     connection: Query<ConnectionHudItem<'_>, With<ClientConnectionEntity>>,
@@ -142,8 +144,17 @@ fn update_debug_hud_text(
         && let Ok(st) = local_states.get(ent)
     {
         let horiz_speed = Vec2::new(st.velocity.x, st.velocity.z).length();
+        let transport_tag = match st.standing_on {
+            Some(tid) => {
+                let name = manifest
+                    .transport_by_id(tid)
+                    .map_or("Transport", |t| t.name.as_str());
+                format!(" | On: {name} ({tid})")
+            }
+            None => String::new(),
+        };
         format!(
-            "Pos: ({:+.2}, {:+.2}, {:+.2}) | Speed: {:.1} m/s | Yaw: {:.2} | {}",
+            "Pos: ({:+.2}, {:+.2}, {:+.2}) | Speed: {:.1} m/s | Yaw: {:.2} | {}{transport_tag}",
             st.position.x,
             st.position.y,
             st.position.z,

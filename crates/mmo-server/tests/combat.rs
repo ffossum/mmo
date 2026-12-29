@@ -14,15 +14,15 @@ use mmo_protocol::{
     AbilityId, ActionError, AimData, CastState, CharacterId, CharacterState, ClientHello,
     CombatChannel, CombatEvent, CombatEventKind, CombatVitals, ControlChannel, EnemyTelegraph,
     EntityId, Faction, InputCommand, MmoProtocolPlugin, NPC_RESPAWN_TICKS, NetEntityId,
-    OwnershipEpoch, PROTOCOL_ID, PROTOCOL_VERSION, PlayerAppearance, ServerWelcome, UnitFaction,
-    UpdateCastAimRequest, UseAbilityRequest, sim_tick_duration,
+    OwnershipEpoch, PROTOCOL_ID, PROTOCOL_VERSION, PlayerAppearance, ServerWelcome, Tick,
+    UnitFaction, UpdateCastAimRequest, UseAbilityRequest, sim_tick_duration,
 };
 use mmo_server::combat::ServerCombatState;
 use mmo_server::npcs::{NpcAiState, NpcBrain};
 use mmo_server::{MmoServerConfig, MmoServerPlugin, ServerBoundAddr};
 use mmo_sim::{
-    DEFAULT_WORLD_SEED, MmoSimPlugin, PROJECTILE_MUZZLE_OFFSET_Y, PendingInput, SimSet, SimTick,
-    WorldTerrainConfig, horizontal_distance, yaw_toward,
+    DEFAULT_WORLD_SEED, MmoSimPlugin, PROJECTILE_MUZZLE_OFFSET_Y, PendingInput, SimPreSet, SimSet,
+    SimTick, SimTickDrivenExternally, WorldTerrainConfig, horizontal_distance, yaw_toward,
 };
 
 #[derive(Resource, Default)]
@@ -84,6 +84,7 @@ fn build_client(server_addr: SocketAddr, client_id: u64, display_name: &str) -> 
                 world_seed: DEFAULT_WORLD_SEED,
             },
         ))
+        .insert_resource(SimTickDrivenExternally)
         .init_resource::<PredictionManager>()
         .init_resource::<TestDesiredInput>()
         .init_resource::<TestWelcome>()
@@ -136,6 +137,13 @@ fn build_client(server_addr: SocketAddr, client_id: u64, display_name: &str) -> 
                     ));
                 }
             },
+        )
+        .add_systems(
+            FixedPreUpdate,
+            (|timeline: Res<LocalTimeline>, mut sim_tick: ResMut<SimTick>| {
+                sim_tick.0 = Tick::new(u64::from(timeline.tick().0));
+            })
+            .in_set(SimPreSet::SyncTick),
         )
         .add_systems(
             FixedPreUpdate,

@@ -5557,6 +5557,8 @@ dependencies = [
  "bevy",
  "gltf",
  "mmo-protocol",
+ "ron",
+ "serde",
  "thiserror 2.0.24",
 ]
 

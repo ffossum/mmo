@@ -22,7 +22,7 @@ pub use components::{
     NetEntityId, PlayerAppearance, ROLLBACK_POSITION_EPSILON, ROLLBACK_VELOCITY_EPSILON,
     SKIN_WIDTH, lerp_angle, lerp_character_state, should_rollback_character_state,
 };
-pub use ids::{CharacterId, EntityId, OwnershipEpoch, SessionId, Tick, ZoneId};
+pub use ids::{CharacterId, EntityId, OwnershipEpoch, SessionId, Tick, TransportId, ZoneId};
 pub use messages::{
     ClientHello, ControlChannel, DEFAULT_SERVER_PORT, DEFAULT_TICK_RATE_HZ, InputCommand,
     NETCODE_CLIENT_TIMEOUT_SECS, NETCODE_TOKEN_EXPIRE_SECS, PROTOCOL_ID, PROTOCOL_VERSION,
@@ -125,12 +125,14 @@ mod tests {
             velocity: Vec3::ZERO,
             yaw: std::f32::consts::TAU - 0.1,
             grounded: true,
+            ..Default::default()
         };
         let b = CharacterState {
             position: Vec3::new(10.0, 3.0, -4.0),
             velocity: Vec3::new(2.0, 0.0, 0.0),
             yaw: 0.1,
             grounded: false,
+            ..Default::default()
         };
 
         let mid = lerp_character_state(a, b, 0.5);
@@ -161,6 +163,65 @@ mod tests {
             ..base
         };
         assert!(should_rollback_character_state(&base, &airborne));
+    }
+
+    #[test]
+    fn transport_relative_lerp_and_rollback_handle_same_and_cross_transport() {
+        let tid = TransportId::new(2);
+        let a = CharacterState {
+            position: Vec3::new(10.0, 2.0, 20.0),
+            velocity: Vec3::ZERO,
+            yaw: 0.2,
+            grounded: true,
+            standing_on: Some(tid),
+            transport_local_pos: Vec3::new(-1.0, 0.92, 0.0),
+            transport_local_yaw: std::f32::consts::TAU - 0.1,
+        };
+        let b = CharacterState {
+            position: Vec3::new(14.0, 2.0, 20.0),
+            velocity: Vec3::ZERO,
+            yaw: 0.4,
+            grounded: true,
+            standing_on: Some(tid),
+            transport_local_pos: Vec3::new(1.0, 0.92, 2.0),
+            transport_local_yaw: 0.1,
+        };
+
+        // Same transport: preserves standing_on and interpolates local coordinates cleanly.
+        let mid = lerp_character_state(a, b, 0.5);
+        assert_eq!(mid.standing_on, Some(tid));
+        assert!((mid.transport_local_pos - Vec3::new(0.0, 0.92, 1.0)).length() < 1e-5);
+        let local_yaw_err = mid
+            .transport_local_yaw
+            .min(std::f32::consts::TAU - mid.transport_local_yaw);
+        assert!(local_yaw_err < 1e-4);
+
+        // Cross-boundary boarding/disembarking: falls back to world coords with standing_on = None.
+        let off_deck = CharacterState::standing_at(14.0, 1.1, 20.0, 0.4);
+        let crossing = lerp_character_state(a, off_deck, 0.5);
+        assert_eq!(crossing.standing_on, None);
+        assert_eq!(crossing.transport_local_pos, Vec3::ZERO);
+
+        // Rollback on same transport uses local epsilon (ignores large world drift if local matches).
+        let same_local_diff_world = CharacterState {
+            position: a.position + Vec3::new(5.0, 0.0, 0.0),
+            transport_local_pos: a.transport_local_pos + Vec3::new(0.005, 0.0, 0.0),
+            ..a
+        };
+        assert!(!should_rollback_character_state(&a, &same_local_diff_world));
+
+        let large_local_drift = CharacterState {
+            transport_local_pos: a.transport_local_pos + Vec3::new(0.1, 0.0, 0.0),
+            ..a
+        };
+        assert!(should_rollback_character_state(&a, &large_local_drift));
+
+        // Transport mismatch always triggers rollback even if world position matches.
+        let diff_transport = CharacterState {
+            standing_on: None,
+            ..a
+        };
+        assert!(should_rollback_character_state(&a, &diff_transport));
     }
 
     #[test]

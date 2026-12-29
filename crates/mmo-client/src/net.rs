@@ -10,9 +10,13 @@ use mmo_protocol::{
     ActionError, ActionErrorKind, CancelCastRequest, CharacterState, ClientHello, CombatChannel,
     CombatEvent, CombatVitals, ControlChannel, DEFAULT_SERVER_PORT, InputCommand,
     MmoProtocolPlugin, NETCODE_CLIENT_TIMEOUT_SECS, NETCODE_TOKEN_EXPIRE_SECS, PROTOCOL_ID,
-    PROTOCOL_VERSION, ServerWelcome, UpdateCastAimRequest, UseAbilityRequest, sim_tick_duration,
+    PROTOCOL_VERSION, ServerWelcome, Tick, UpdateCastAimRequest, UseAbilityRequest,
+    sim_tick_duration,
 };
-use mmo_sim::{DEFAULT_WORLD_SEED, MmoSimPlugin, PendingInput, SimSet};
+use mmo_sim::{
+    DEFAULT_WORLD_SEED, MmoSimPlugin, PendingInput, SimPreSet, SimSet, SimTick,
+    SimTickDrivenExternally,
+};
 
 /// Wait a few rendered frames before opening the Netcode handshake so initial GPU shader/pipeline
 /// compilation does not stall keepalives during the first connect attempt.
@@ -142,6 +146,7 @@ impl Plugin for MmoClientNetPlugin {
         })
         .add_plugins(MmoProtocolPlugin)
         .add_plugins(MmoSimPlugin { world_seed })
+        .insert_resource(SimTickDrivenExternally)
         .init_resource::<PredictionManager>()
         .insert_resource(self.config.clone())
         .init_resource::<DesiredInput>()
@@ -153,7 +158,10 @@ impl Plugin for MmoClientNetPlugin {
         .add_message::<IncomingCombatEvent>()
         .add_systems(
             FixedPreUpdate,
-            write_local_client_input.in_set(InputSystems::WriteClientInputs),
+            (
+                sync_sim_tick_from_local_timeline.in_set(SimPreSet::SyncTick),
+                write_local_client_input.in_set(InputSystems::WriteClientInputs),
+            ),
         )
         .add_systems(FixedUpdate, apply_predicted_inputs.in_set(SimSet::Input))
         .add_systems(
@@ -374,6 +382,12 @@ fn on_interpolated_player_added(
     commands.entity(entity).insert(
         Transform::from_translation(state.position).with_rotation(Quat::from_rotation_y(state.yaw)),
     );
+}
+
+/// Synchronizes `mmo-sim`'s `SimTick` to `lightyear`'s `LocalTimeline` during both live fixed
+/// steps AND rollback replays so kinematic transport colliders match the server tick-for-tick.
+fn sync_sim_tick_from_local_timeline(timeline: Res<LocalTimeline>, mut sim_tick: ResMut<SimTick>) {
+    sim_tick.0 = Tick::new(u64::from(timeline.tick().0));
 }
 
 fn write_local_client_input(

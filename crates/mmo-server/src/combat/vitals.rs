@@ -215,6 +215,9 @@ pub(super) fn step_combat_drop_regen_and_respawns(
                     velocity: Vec3::ZERO,
                     yaw: unit.server_state.spawn_yaw,
                     grounded: true,
+                    standing_on: None,
+                    transport_local_pos: Vec3::ZERO,
+                    transport_local_yaw: 0.0,
                 };
                 if unit.state.set_if_neq(respawn_state) {
                     unit.transform.translation = respawn_state.position;

@@ -6,11 +6,12 @@ use mmo_protocol::{
 };
 use mmo_sim::{
     PROJECTILE_MUZZLE_OFFSET_Y, SpatialQuery, UnitHitbox, clamp_ground_aim_point, forward_from_yaw,
-    raycast_crosshair_aim, world_static_filter, yaw_toward,
+    raycast_crosshair_aim, world_solid_filter, yaw_toward,
 };
 
 use crate::camera::{CameraControlSet, OrbitCamera};
 use crate::net::{ClientCombatOutbox, CombatInputSet, LocalPlayerEntity};
+use crate::transports::{RenderedTransportPoses, TransportVisualSet};
 use crate::world::PlayerUnderRoof;
 
 const CURSOR_RAY_MAX_DIST: f32 = 80.0;
@@ -45,6 +46,7 @@ impl Plugin for TargetingAndCombatInputPlugin {
             (update_cursor_aim, handle_action_combat_inputs)
                 .chain()
                 .after(CameraControlSet)
+                .after(TransportVisualSet)
                 .in_set(CombatInputSet),
         );
     }
@@ -63,6 +65,7 @@ fn update_cursor_aim(
     spatial_query: SpatialQuery,
     local_player: Res<LocalPlayerEntity>,
     under_roof: Res<PlayerUnderRoof>,
+    rendered_transports: Option<Res<RenderedTransportPoses>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     cameras: Query<(&Camera, &GlobalTransform, &OrbitCamera)>,
     units: Query<UnitHitboxQueryItem<'_>>,
@@ -74,10 +77,15 @@ fn update_cursor_aim(
     let Ok((camera, cam_tf, orbit_cam)) = cameras.single() else {
         return;
     };
+    let resolve_pos = |st: &CharacterState| {
+        rendered_transports
+            .as_deref()
+            .map_or(st.position, |rt| rt.resolve_character_pose(st).0)
+    };
     let (local_id, player_pos) = local_player
         .0
         .and_then(|e| units.get(e).ok())
-        .map(|(id, st, _, _)| (Some(id.0), st.position))
+        .map(|(id, st, _, _)| (Some(id.0), resolve_pos(st)))
         .unwrap_or((None, Vec3::ZERO));
 
     // While holding RMB (cursor hidden/locked), aim straight ahead along the camera direction
@@ -114,20 +122,20 @@ fn update_cursor_aim(
         .iter()
         .map(|(id, st, faction, vitals)| UnitHitbox {
             entity_id: id.0,
-            position: st.position,
+            position: resolve_pos(st),
             faction: faction.0,
             alive: vitals.alive,
         })
         .collect();
 
-    // When the player is inside a cave (under a hidden roof), pierce through overhead roof shells,
-    // downward-facing ceilings, and hollow wall backfaces above player head height so cursor aiming
-    // lands cleanly on the cave floor, interior walls, and enemies at the player's level.
+    // When the player is inside a cave or under a ship's upper canopy (under a hidden roof),
+    // pierce through overhead roof shells, downward-facing ceilings, and hollow wall backfaces
+    // above player head height so cursor aiming lands cleanly on the floor/deck at player level.
     let indoor_cutaway_y = under_roof
         .0
         .map(|ceiling_y| (player_pos.y + 1.1).min(ceiling_y - 0.15));
 
-    let world_filter = world_static_filter();
+    let world_filter = world_solid_filter();
     let hit = raycast_crosshair_aim(
         ray.origin,
         ray.direction,

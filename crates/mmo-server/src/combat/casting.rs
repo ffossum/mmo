@@ -10,7 +10,7 @@ use mmo_protocol::{
 use mmo_sim::{
     PROJECTILE_MUZZLE_OFFSET_Y, SpatialQuery, UnitHitbox, clamp_ground_aim_point,
     resolve_ground_aoe_hits, resolve_melee_cleave_hits, validate_cast_completion,
-    world_static_filter,
+    world_solid_filter,
 };
 
 use crate::npcs::NpcBrain;
@@ -189,7 +189,7 @@ pub(super) fn execute_triggered_abilities(
     mut executions: MessageReader<AbilityExecution>,
     mut out: AbilityEffectWriters<'_>,
 ) {
-    let world_filter = world_static_filter();
+    let world_filter = world_solid_filter();
 
     for exec in executions.read() {
         let Ok((caster_state, caster_faction)) = casters.get(exec.caster_entity) else {

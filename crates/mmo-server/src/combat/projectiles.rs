@@ -1,7 +1,7 @@
 use bevy::prelude::*;
 use mmo_protocol::{CharacterState, CombatEventKind, ProjectileState};
 use mmo_sim::{
-    ProjectileStepOutcome, SIM_DT, SpatialQuery, step_projectile_segment, world_static_filter,
+    ProjectileStepOutcome, SIM_DT, SpatialQuery, step_projectile_segment, world_solid_filter,
 };
 
 use super::{CombatSpatialIndex, DamageIntent, OutboundCombatEvent, ServerProjectile};
@@ -23,7 +23,7 @@ pub(super) fn step_projectiles(
     mut dmg_writer: MessageWriter<DamageIntent>,
     mut ev_writer: MessageWriter<OutboundCombatEvent>,
 ) {
-    let world_filter = world_static_filter();
+    let world_filter = world_solid_filter();
 
     for (proj_entity, mut proj_state, mut srv_proj, mut proj_tf) in &mut projectiles {
         let outcome = step_projectile_segment(

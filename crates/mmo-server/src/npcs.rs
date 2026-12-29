@@ -5,8 +5,8 @@ use mmo_protocol::{
     NetEntityId, PlayerAppearance, TelegraphShape, UnitFaction,
 };
 use mmo_sim::{
-    PendingInput, SpatialQuery, WorldTerrainConfig, has_line_of_sight, horizontal_distance,
-    world_static_filter, yaw_toward,
+    PendingInput, SpatialQuery, WorldTerrainConfig, ZoneManifest, has_line_of_sight,
+    horizontal_distance, world_solid_filter, yaw_toward,
 };
 
 use crate::ServerIdAllocator;
@@ -50,164 +50,27 @@ impl NpcBrain {
     }
 }
 
-struct NpcSpawnSpec {
-    name: &'static str,
-    archetype: &'static str,
-    faction: Faction,
-    color_rgba: [f32; 4],
-    x: f32,
-    y_override: Option<f32>,
-    z: f32,
-    yaw: f32,
-    max_hp: u32,
-    aggro_radius: f32,
-    leash_radius: f32,
-    attack_damage: u32,
-    attack_range: f32,
-    attack_interval_ticks: u16,
-    windup_ticks: u16,
-    telegraph_shape: TelegraphShape,
-}
-
-const CONE_HALF_ANGLE: f32 = 50.0_f32.to_radians();
-
-const ZONE_NPCS: &[NpcSpawnSpec] = &[
-    // Stationary training dummy right near the north plaza & pillar.
-    NpcSpawnSpec {
-        name: "Training Dummy",
-        archetype: "training_dummy",
-        faction: Faction::TrainingDummy,
-        color_rgba: [0.85, 0.72, 0.35, 1.0],
-        x: -3.5,
-        y_override: None,
-        z: -6.5,
-        yaw: std::f32::consts::PI,
-        max_hp: 600,
-        aggro_radius: 0.0,
-        leash_radius: 0.0,
-        attack_damage: 0,
-        attack_range: 0.0,
-        attack_interval_ticks: 60,
-        windup_ticks: 0,
-        telegraph_shape: TelegraphShape::Circle { radius: 0.0 },
-    },
-    NpcSpawnSpec {
-        name: "Kobold Scout",
-        archetype: "hostile_npc",
-        faction: Faction::HostileNpc,
-        color_rgba: [0.82, 0.24, 0.20, 1.0],
-        x: 15.0,
-        y_override: None,
-        z: -10.0,
-        yaw: 0.8,
-        max_hp: 90,
-        aggro_radius: 9.0,
-        leash_radius: 26.0,
-        attack_damage: 12,
-        attack_range: 3.3,
-        attack_interval_ticks: 66,
-        windup_ticks: 18, // 0.60 s frontal cone telegraph
-        telegraph_shape: TelegraphShape::Cone {
-            range: 3.8,
-            half_angle_rad: CONE_HALF_ANGLE,
-        },
-    },
-    NpcSpawnSpec {
-        name: "Defias Bruiser",
-        archetype: "hostile_npc",
-        faction: Faction::HostileNpc,
-        color_rgba: [0.68, 0.16, 0.22, 1.0],
-        x: -14.0,
-        y_override: None,
-        z: -13.0,
-        yaw: -0.7,
-        max_hp: 120,
-        aggro_radius: 9.0,
-        leash_radius: 26.0,
-        attack_damage: 20,
-        attack_range: 3.0,
-        attack_interval_ticks: 84,
-        windup_ticks: 24, // 0.80 s heavy ground slam circle
-        telegraph_shape: TelegraphShape::Circle { radius: 3.4 },
-    },
-    NpcSpawnSpec {
-        name: "Timber Wolf",
-        archetype: "hostile_npc",
-        faction: Faction::HostileNpc,
-        color_rgba: [0.58, 0.30, 0.22, 1.0],
-        x: 12.0,
-        y_override: None,
-        z: 13.0,
-        yaw: 2.3,
-        max_hp: 85,
-        aggro_radius: 10.0,
-        leash_radius: 26.0,
-        attack_damage: 14,
-        attack_range: 3.4,
-        attack_interval_ticks: 62,
-        windup_ticks: 18, // 0.60 s frontal bite cone
-        telegraph_shape: TelegraphShape::Cone {
-            range: 3.9,
-            half_angle_rad: CONE_HALF_ANGLE,
-        },
-    },
-    NpcSpawnSpec {
-        name: "Hill Marauder",
-        archetype: "hostile_npc",
-        faction: Faction::HostileNpc,
-        color_rgba: [0.76, 0.20, 0.32, 1.0],
-        x: -16.0,
-        y_override: None,
-        z: 14.0,
-        yaw: -2.4,
-        max_hp: 110,
-        aggro_radius: 9.0,
-        leash_radius: 26.0,
-        attack_damage: 18,
-        attack_range: 3.0,
-        attack_interval_ticks: 80,
-        windup_ticks: 24, // 0.80 s ground slam circle
-        telegraph_shape: TelegraphShape::Circle { radius: 3.3 },
-    },
-    // Hostile guardian patrolling inside the North Cave chamber!
-    NpcSpawnSpec {
-        name: "Cave Lurker",
-        archetype: "hostile_npc",
-        faction: Faction::HostileNpc,
-        color_rgba: [0.52, 0.22, 0.62, 1.0],
-        x: 0.0,
-        y_override: Some(0.15),
-        z: -30.0,
-        yaw: std::f32::consts::PI,
-        max_hp: 115,
-        aggro_radius: 8.5,
-        leash_radius: 22.0,
-        attack_damage: 16,
-        attack_range: 3.1,
-        attack_interval_ticks: 78,
-        windup_ticks: 22, // 0.73 s cave slam circle
-        telegraph_shape: TelegraphShape::Circle { radius: 3.1 },
-    },
-];
-
 pub(crate) fn spawn_zone_npcs(
     mut commands: Commands,
+    manifest: Res<ZoneManifest>,
     terrain: Res<WorldTerrainConfig>,
     mut allocator: ResMut<ServerIdAllocator>,
 ) {
-    for spec in ZONE_NPCS {
+    for spec in &manifest.npcs {
         let entity_id = allocator.alloc_entity_id();
+        let [x, z] = spec.position;
         let ground_y = spec
             .y_override
-            .unwrap_or_else(|| terrain.sample_height(spec.x, spec.z));
-        let initial_state = CharacterState::standing_at(spec.x, ground_y, spec.z, spec.yaw);
+            .unwrap_or_else(|| terrain.sample_height(x, z));
+        let yaw = spec.yaw_deg.to_radians().rem_euclid(std::f32::consts::TAU);
+        let initial_state = CharacterState::standing_at(x, ground_y, z, yaw);
 
         commands.spawn((
             (
                 NetEntityId(entity_id),
                 PlayerAppearance {
-                    display_name: spec.name.to_string(),
-                    archetype: spec.archetype.to_string(),
+                    display_name: spec.name.clone(),
+                    archetype: spec.archetype.clone(),
                     color_rgba: spec.color_rgba,
                 },
                 UnitFaction(spec.faction),
@@ -230,10 +93,10 @@ pub(crate) fn spawn_zone_npcs(
                     attack_range: spec.attack_range,
                     attack_interval_ticks: spec.attack_interval_ticks,
                     windup_ticks: spec.windup_ticks,
-                    telegraph_shape: spec.telegraph_shape,
+                    telegraph_shape: spec.telegraph.into(),
                     swing_cooldown_ticks: 0,
                     los_lost_ticks: 0,
-                    move_speed_scale: 0.78,
+                    move_speed_scale: spec.move_speed_scale,
                     state: NpcAiState::Idle,
                 },
             ),
@@ -264,7 +127,7 @@ pub(crate) fn drive_npc_ai_movement(
         &mut NpcBrain,
     )>,
 ) {
-    let world_filter = world_static_filter();
+    let world_filter = world_solid_filter();
     let alive_players: Vec<(EntityId, Vec3)> = players
         .iter()
         .filter(|(_, _, vitals, faction)| vitals.alive && faction.0 == Faction::Player)

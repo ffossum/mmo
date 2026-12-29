@@ -10,6 +10,7 @@ use mmo_client::hud::DebugHudPlugin;
 use mmo_client::input::PlayerInputPlugin;
 use mmo_client::net::{ClientNetConfig, MmoClientNetPlugin};
 use mmo_client::targeting::TargetingAndCombatInputPlugin;
+use mmo_client::transports::TransportVisualsPlugin;
 use mmo_client::world::WorldRenderPlugin;
 use mmo_protocol::{PROTOCOL_VERSION, parse_netcode_key_hex};
 
@@ -123,6 +124,7 @@ fn main() {
                 }),
             MmoClientNetPlugin { config },
             WorldRenderPlugin,
+            TransportVisualsPlugin,
             CharacterVisualsPlugin,
             OrbitCameraPlugin,
             PlayerInputPlugin,

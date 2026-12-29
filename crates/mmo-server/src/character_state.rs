@@ -49,6 +49,9 @@ impl CharacterSnapshot {
             velocity: Vec3::ZERO,
             yaw: self.yaw,
             grounded: true,
+            standing_on: None,
+            transport_local_pos: Vec3::ZERO,
+            transport_local_yaw: 0.0,
         }
     }
 
@@ -187,6 +190,17 @@ pub(crate) fn sync_active_character_snapshots(
     query: Query<DirtyCharacterItem<'_>, DirtyCharacterFilter>,
 ) {
     for (identity, state, appearance, vitals) in &query {
+        // Safe logout fallback (ADR-021): only persist world position when firmly grounded on
+        // static world geometry. While riding a moving transport OR airborne (e.g. jumping on a
+        // cruising ship), preserve the character's last safe static ground position.
+        let (safe_position, safe_yaw) = if (!state.grounded || state.standing_on.is_some())
+            && let Some(prev) = registry.get(identity.character_id)
+        {
+            (prev.position, prev.yaw)
+        } else {
+            (state.position, state.yaw)
+        };
+
         let snapshot = CharacterSnapshot {
             character_id: identity.character_id,
             zone_id: identity.zone_id,
@@ -194,8 +208,8 @@ pub(crate) fn sync_active_character_snapshots(
             display_name: appearance.display_name.clone(),
             archetype: appearance.archetype.clone(),
             color_rgba: appearance.color_rgba,
-            position: state.position,
-            yaw: state.yaw,
+            position: safe_position,
+            yaw: safe_yaw,
             hp: vitals.hp,
             max_hp: vitals.max_hp,
             mana: vitals.mana,
@@ -261,5 +275,83 @@ mod tests {
         let stored = registry.get(char_id).unwrap();
         assert_eq!(stored.position, Vec3::new(10.0, 0.9, -25.0));
         assert_eq!(stored.ownership_epoch, OwnershipEpoch::new(2));
+    }
+
+    #[test]
+    fn safe_logout_fallback_preserves_last_static_ground_position_while_on_transport() {
+        let mut app = App::new();
+        app.init_resource::<InMemoryCharacterRegistry>()
+            .add_systems(Update, sync_active_character_snapshots);
+
+        let char_id = CharacterId::new(77);
+        let zone_id = ZoneId::new(1);
+        let safe_spawn = CharacterState::standing_at(-1.0, 0.30, 14.5, 0.5);
+        let appearance = PlayerAppearance::default();
+        let vitals = CombatVitals::player_default();
+
+        let snap = app
+            .world_mut()
+            .resource_mut::<InMemoryCharacterRegistry>()
+            .claim_or_create(char_id, zone_id, safe_spawn, appearance.clone(), vitals);
+
+        // Character is now riding transport #2 high in the air with modified HP.
+        let mut mid_voyage = CharacterState::standing_at(20.0, 6.8, 28.0, 1.2);
+        mid_voyage.standing_on = Some(mmo_protocol::TransportId::new(2));
+        mid_voyage.transport_local_pos = Vec3::new(0.0, 0.92, 0.0);
+
+        let mut damaged_vitals = vitals;
+        damaged_vitals.hp = 60;
+
+        let entity = app
+            .world_mut()
+            .spawn((
+                ActiveCharacterIdentity {
+                    character_id: snap.character_id,
+                    zone_id: snap.zone_id,
+                    ownership_epoch: snap.ownership_epoch,
+                },
+                mid_voyage,
+                appearance,
+                damaged_vitals,
+            ))
+            .id();
+
+        app.update();
+
+        let stored = app
+            .world()
+            .resource::<InMemoryCharacterRegistry>()
+            .get(char_id)
+            .expect("snapshot stored");
+        assert_eq!(
+            stored.position, safe_spawn.position,
+            "mid-voyage transport world position must NOT overwrite last safe static position"
+        );
+        assert_eq!(
+            stored.hp, 60,
+            "vitals changes should still persist while standing on a transport"
+        );
+
+        // Jumping mid-voyage (`grounded = false, standing_on = None`) must also preserve the safe position.
+        app.world_mut().entity_mut(entity).insert(CharacterState {
+            position: Vec3::new(20.0, 9.5, 28.0),
+            velocity: Vec3::new(0.0, 5.0, 0.0),
+            yaw: 1.2,
+            grounded: false,
+            standing_on: None,
+            transport_local_pos: Vec3::ZERO,
+            transport_local_yaw: 0.0,
+        });
+        app.update();
+
+        let stored_after_jump = app
+            .world()
+            .resource::<InMemoryCharacterRegistry>()
+            .get(char_id)
+            .expect("snapshot stored");
+        assert_eq!(
+            stored_after_jump.position, safe_spawn.position,
+            "airborne mid-jump position must NOT overwrite last safe static position"
+        );
     }
 }

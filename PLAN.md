@@ -87,19 +87,21 @@ Sequential, verifiable engineering phases evolving from a clean Rust/Bevy techni
 
 ---
 
-## [ ] Phase 5: Data-Driven Zone Manifests & Moving Platforms (Elevators & Ships)
-**Goal:** Replace hardcoded zone layout with shared plain-text zone manifests and implement deterministic, latency-resilient moving platforms & transports (elevators, lifts, and WoW-style ships) across `mmo-protocol`, `mmo-sim`, `mmo-server`, and `mmo-client` before persistence and multi-zone handoff (ADR-020).
+## [x] Phase 5: Data-Driven Zone Manifests & Moving Platforms (Elevators & Ships)
+**Goal:** Replace hardcoded zone layout with shared plain-text zone manifests and implement deterministic, latency-resilient moving platforms & transports (elevators, lifts, and WoW-style ships) across `mmo-protocol`, `mmo-sim`, `mmo-server`, and `mmo-client` before persistence and multi-zone handoff (ADR-020, ADR-021).
 **Dependencies:** Phase 4.
-**High-Level Scope (detailed in `TASKS.md` when Phase 5 starts):**
-- Shared plain-text zone manifest (`.ron`/`.toml`) declaring terrain source, static `.glb`/`.col.glb` props, client lights, NPC spawns, and moving platform routes—loaded identically by `mmo-sim`, `mmo-server`, and `mmo-client`.
-- Tick-deterministic kinematic platform paths in `mmo-sim` (`(TransportId, SimTick) -> Transform`) so server, client prediction, and rollback never drift.
-- Transport-relative `CharacterState` (`standing_on: Option<TransportId>` + local coordinates/yaw) and transport-local remote interpolation (`lerp_character_state`) so players stand solidly on moving elevators and ships under simulated latency without sliding or rubberbanding.
-- Kinematic boarding/disembarking, jumping off moving platforms, idle-sleep handling while riding, multi-deck/cutaway aiming compatibility, and `LinkConditioner` integration tests.
-**Definition of Done:**
-- `cargo fmt --all -- --check`
-- `cargo clippy --workspace --all-targets -- -D warnings`
-- `cargo test --workspace` passes deterministic platform carry, boarding/disembarking, jump-off, and `LinkConditioner` moving-ship convergence tests.
-- Live 2-client localhost smoke test riding both an elevator and a moving ship together with zero visual sliding or jitter.
+**Completed Deliverables:**
+- `assets/zones/zone_01/zone.ron` & `crates/mmo-sim/src/zone_manifest.rs`: Evaluated Bevy Scene Notation (BSN) vs. `.ron` vs. `.toml` (ADR-021), adopted a shared render-free `.ron` `ZoneManifest` schema (`ron 0.12`, supporting `ProceduralPoC` and `TrimeshOnly` terrain, static obstacles/props, client lights, NPC spawns, and moving transports), and migrated all hardcoded Zone 01 layout, North Cave, lights, and 6 NPCs out of Rust.
+- `crates/mmo-protocol`: Added `TransportId` (`tr#`) and transport-relative `CharacterState` (`standing_on`, `transport_local_pos`, `transport_local_yaw`), transport-local `should_rollback_character_state`, and safe cross-boundary `lerp_character_state`.
+- `crates/mmo-sim`: Added tick-deterministic `f64` cyclic path evaluation (`transport.rs`: `Elevator` ease-in-out shuttles + `WaypointLoop` ships with dock dwells & shortest-arc yaw turns) synced to `lightyear`'s `LocalTimeline`, moved `avian3d`'s `PhysicsSchedule` to `FixedPreUpdate` immediately after `update_transport_colliders` so `SpatialQuery` matches exact tick-`T` colliders during live ticks and rollbacks, and updated `step_character_full` for kinematic carry, boarding/disembarking, jump-off velocity inheritance, `GameLayer::MovingPlatform` + `world_solid_filter()`, and disabled idle sleep while riding.
+- `crates/mmo-server` & `crates/mmo-client`: Server NPC spawning from `ZoneManifest`, grounded-static-only safe logout fallback (`character_state.rs`), `TransportVisualsPlugin` rendering `Plaza Lift` (`tr#1`) and multi-deck `Stormwind Ferry` (`tr#2`) at `(T - 1) + overstep_fraction`, deck-locked local/remote `CharacterVisual` transforms ordered `TransportVisualSet -> CharacterVisualSet -> OrbitCamera / FloatingHpBar`, `DeckRoof` cutaway, `world_solid_filter()` aiming/combat, and `F3` HUD transport indicator.
+**Definition of Done (Verified):**
+- `cargo fmt --all -- --check` — passed.
+- `cargo clippy --workspace --all-targets -- -D warnings` — passed (0 warnings).
+- `cargo check -p mmo-protocol/mmo-server/mmo-client --no-default-features` — passed.
+- `cargo tree -p mmo-server` — verified zero `bevy_render`, `bevy_winit`, or `bevy_gltf` dependencies.
+- `cargo test --workspace` — passed (**45/45**: `6/6` `mmo-client`, `5/5` `mmo-protocol`, `2/2` `mmo-server` unit + `4/4` combat + `3/3` networking incl. 100 ms RTT + 5% loss 2-client moving-ship convergence, `5/5` `mmo-sim` combat + `5/5` mesh_collider + `9/9` simulation + `6/6` transports).
+- Live 2-client localhost smoke test — verified on macOS riding both `Plaza Lift` and `Stormwind Ferry` together with smooth carry, stairs, aiming, and zero visual sliding or jitter.
 
 ---
 

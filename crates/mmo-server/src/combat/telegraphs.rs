@@ -6,7 +6,7 @@ use mmo_protocol::{
 };
 use mmo_sim::{
     SimTick, SpatialQuery, has_line_of_sight, horizontal_distance, resolve_telegraph_hits,
-    world_static_filter, yaw_toward,
+    world_solid_filter, yaw_toward,
 };
 
 use crate::npcs::{NpcAiState, NpcBrain};
@@ -36,7 +36,7 @@ pub(super) fn step_npc_telegraphs(
     mut ev_writer: MessageWriter<OutboundCombatEvent>,
 ) {
     let now_raw = sim_tick.0.raw();
-    let world_filter = world_static_filter();
+    let world_filter = world_solid_filter();
 
     for mut npc in &mut npcs {
         if npc.faction.0 != Faction::HostileNpc {
