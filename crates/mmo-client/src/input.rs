@@ -62,6 +62,32 @@ pub fn resolve_face_yaw(
     }
 }
 
+/// Minimum facing delta (radians, ~0.057 deg) required before updating `InputCommand::yaw`.
+///
+/// Prevents sub-pixel cursor raycast float jitter from breaking `lightyear`'s `SameAsPrecedent`
+/// run-length compression across redundant UDP input packets while standing still or riding
+/// moving transports.
+const YAW_CHANGE_EPSILON_RAD: f32 = 1e-3;
+
+fn shortest_angle_delta(a: f32, b: f32) -> f32 {
+    let tau = std::f32::consts::TAU;
+    let mut d = (a - b).rem_euclid(tau);
+    if d > std::f32::consts::PI {
+        d -= tau;
+    }
+    d.abs()
+}
+
+fn stabilize_yaw(candidate_yaw: f32, prev_yaw: f32) -> f32 {
+    let normalized = candidate_yaw.rem_euclid(std::f32::consts::TAU);
+    let prev_normalized = prev_yaw.rem_euclid(std::f32::consts::TAU);
+    if shortest_angle_delta(normalized, prev_normalized) < YAW_CHANGE_EPSILON_RAD {
+        prev_normalized
+    } else {
+        normalized
+    }
+}
+
 /// Pure camera-relative movement & combat-aware facing calculation.
 #[must_use]
 pub fn compute_character_input(ctx: CharacterInputContext) -> InputCommand {
@@ -75,7 +101,8 @@ pub fn compute_character_input(ctx: CharacterInputContext) -> InputCommand {
         wish_world /= wish_len;
     }
 
-    if let Some(face_yaw) = ctx.cursor_face_yaw {
+    if let Some(raw_face_yaw) = ctx.cursor_face_yaw {
+        let face_yaw = stabilize_yaw(raw_face_yaw, ctx.prev_character_yaw);
         let char_forward = forward_from_yaw(face_yaw);
         let char_right = Quat::from_rotation_y(face_yaw) * Vec3::X;
         return InputCommand {
@@ -89,7 +116,8 @@ pub fn compute_character_input(ctx: CharacterInputContext) -> InputCommand {
 
     // Out of combat: turn into the camera-relative movement direction.
     if wish_world.length_squared() > 1e-6 {
-        let run_yaw = yaw_toward(Vec3::ZERO, wish_world).unwrap_or(ctx.prev_character_yaw);
+        let raw_run_yaw = yaw_toward(Vec3::ZERO, wish_world).unwrap_or(ctx.prev_character_yaw);
+        let run_yaw = stabilize_yaw(raw_run_yaw, ctx.prev_character_yaw);
         InputCommand {
             move_forward: wish_world.length().min(1.0),
             move_right: 0.0,
@@ -272,5 +300,30 @@ mod tests {
             jump: false,
         });
         assert!(angle_diff(idle.yaw, 0.75) < 1e-4);
+    }
+
+    #[test]
+    fn yaw_hysteresis_suppresses_sub_milliradian_jitter_but_tracks_real_turns() {
+        let prev_yaw = 4.462_687_5_f32;
+        let jittered = compute_character_input(CharacterInputContext {
+            cam_forward_axis: 0.0,
+            cam_right_axis: 0.0,
+            camera_yaw: 0.0,
+            prev_character_yaw: prev_yaw,
+            cursor_face_yaw: Some(4.462_685),
+            jump: false,
+        });
+        assert_eq!(jittered.yaw, prev_yaw);
+
+        let turned_yaw = prev_yaw + 0.05;
+        let turned = compute_character_input(CharacterInputContext {
+            cam_forward_axis: 0.0,
+            cam_right_axis: 0.0,
+            camera_yaw: 0.0,
+            prev_character_yaw: prev_yaw,
+            cursor_face_yaw: Some(turned_yaw),
+            jump: false,
+        });
+        assert!(angle_diff(turned.yaw, turned_yaw) < 1e-6);
     }
 }

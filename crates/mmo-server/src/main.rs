@@ -28,10 +28,14 @@ fn load_server_private_key() -> [u8; 32] {
 }
 
 fn main() {
+    // Exclude `lightyear_debug` by default: lightyear emits per-packet client timing diagnostics
+    // (including late/rewritten untrusted client inputs) at ERROR under `lightyear_debug::input`.
+    // Untrusted client jitter or malicious packet delays must never flood production server logs
+    // or stall the 30 Hz tick loop on log I/O. Override via `RUST_LOG` when profiling netcode.
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,lightyear_debug=off")),
         )
         .init();
 
