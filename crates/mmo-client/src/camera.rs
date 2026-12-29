@@ -31,6 +31,9 @@ pub struct OrbitCamera {
     pub character_yaw: f32,
     /// True while RMB is held and the OS cursor is locked/hidden for smooth camera rotation.
     pub rmb_orbiting: bool,
+    /// Cursor position saved when entering RMB orbit so Windows (`CursorGrabMode::Confined`)
+    /// restores the cursor cleanly to its original spot on release.
+    pub saved_cursor_pos: Option<Vec2>,
 }
 
 impl Default for OrbitCamera {
@@ -43,6 +46,7 @@ impl Default for OrbitCamera {
             max_distance: 28.0,
             character_yaw: 0.0,
             rmb_orbiting: false,
+            saved_cursor_pos: None,
         }
     }
 }
@@ -87,7 +91,7 @@ fn update_orbit_controls(
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     mut motion_reader: MessageReader<MouseMotion>,
     mut wheel_reader: MessageReader<MouseWheel>,
-    mut windows: Query<(&Window, &mut CursorOptions), With<PrimaryWindow>>,
+    mut windows: Query<(&mut Window, &mut CursorOptions), With<PrimaryWindow>>,
     mut cameras: Query<&mut OrbitCamera>,
 ) {
     let Ok(mut cam) = cameras.single_mut() else {
@@ -99,10 +103,15 @@ fn update_orbit_controls(
         mouse_delta += ev.delta;
     }
 
-    if let Ok((window, mut cursor)) = windows.single_mut() {
+    if let Ok((mut window, mut cursor)) = windows.single_mut() {
         let should_orbit = window.focused && mouse_buttons.pressed(MouseButton::Right);
         if should_orbit != cam.rmb_orbiting {
             cam.rmb_orbiting = should_orbit;
+            if should_orbit {
+                cam.saved_cursor_pos = window.cursor_position();
+            } else if let Some(saved_pos) = cam.saved_cursor_pos.take() {
+                window.set_cursor_position(Some(saved_pos));
+            }
             set_cursor_locked(&mut cursor, should_orbit);
         }
     } else {

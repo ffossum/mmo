@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use bevy::prelude::*;
 use lightyear::prelude::client::input::InputSystems;
@@ -203,11 +203,16 @@ fn spawn_client_connection(commands: &mut Commands, config: &ClientNetConfig) ->
         link = link.with_conditioner(RecvLinkConditioner::new(cond_cfg.clone()));
     }
 
+    let local_addr = match config.server_addr {
+        SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+        SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+    };
+
     let client_entity = commands
         .spawn((
             ClientConnectionEntity,
             netcode_client,
-            LocalAddr(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+            LocalAddr(local_addr),
             UdpIo::default(),
             link,
             ReplicationReceiver,

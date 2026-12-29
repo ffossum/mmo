@@ -35,21 +35,22 @@ crates/
 - **Zone-local coordinates & mesh-capable geometry:** World positions are zone-local `f32` (`(ZoneId, Vec3)`). Terrain/level geometry must support caves, overhangs, and full static-mesh landscapes (`Collider::trimesh`) without assuming a single heightmap (ADR-016).
 - **Headless server:** `mmo-sim` and `mmo-server` must never pull in `bevy_render`, `bevy_winit`, or GPU dependencies.
 - **Minimal `avian3d` plugins:** Keep unused dynamic physics plugins deactivated in `mmo-sim` until dynamic bodies are explicitly needed (ADR-012).
-- **Portability:** Compile/develop for local macOS now without aiming for cross-platform bitwise determinism, but never introduce OS-specific crates or platform-only APIs.
+- **Portability:** Support macOS, Linux, and Windows (including WSL2 Linux server + native Windows MSVC client via `cargo-xwin`) without aiming for cross-platform bitwise determinism; never introduce OS-specific crates or platform-only APIs.
 - **No zone layering & no cross-border combat:** Realm players share one world (scale crowded capitals via AOI + idle sleep + `set_if_neq` change-detection hygiene); zone borders are non-combat corridors (ADR-011, ADR-016).
 - **Storage abstraction:** Never embed raw SQL or DB driver types outside `mmo-storage`. All character saves must respect `OwnershipEpoch` fencing.
 - **Non-blocking tick loop:** Persistence and out-of-band services must never block the 30 Hz Bevy `FixedUpdate` loop.
 
 ## 5. Toolchain & Verification Commands
 - **Target Stack:** Rust stable (`rustc 1.100+`), Bevy `0.20`, `avian3d` `0.8`, `lightyear` `0.31`.
-- **Format check:** `cargo fmt --all -- --check`
-- **Lint (zero warnings):** `cargo clippy --workspace --all-targets -- -D warnings`
-- **Build workspace:** `cargo check --workspace --all-targets`
-- **Run all tests:** `cargo test --workspace`
-- **Verify headless server build:** `cargo check -p mmo-server` (and verify `cargo tree -p mmo-server` excludes `bevy_render` / `bevy_winit`)
+- **Task runner (`justfile`):** OS-aware recipes (`just server`, `just client`, `just two-clients`, `just verify`). On WSL2, `just server` runs Linux `mmo-server` on `0.0.0.0:5000`, `just client` cross-compiles `mmo-client` for `x86_64-pc-windows-msvc` via `cargo-xwin` and runs it natively on Windows, and `just verify`/`test`/`clippy` validate server/sim/protocol on Linux + client on Windows MSVC.
+- **Format check:** `cargo fmt --all -- --check` (`just fmt-check`)
+- **Lint (zero warnings):** `cargo clippy --workspace --all-targets -- -D warnings` (or `just clippy`)
+- **Build workspace:** `cargo check --workspace --all-targets` (or `just check`)
+- **Run all tests:** `cargo test --workspace` (or `just test`)
+- **Verify headless server build:** `cargo check -p mmo-server` (and `just check-headless` to verify `cargo tree -p mmo-server` excludes `bevy_render` / `bevy_winit` / `bevy_gltf`)
 - **Run local PoC (Phase 3+):**
-  - Server: `cargo run -p mmo-server`
-  - Client: `cargo run -p mmo-client`
+  - Server: `just server` (or `cargo run -p mmo-server`)
+  - Client: `just client` (or `cargo run -p mmo-client`, or on WSL2: `cargo xwin build -p mmo-client --target x86_64-pc-windows-msvc`)
 
 ## 6. Coding Conventions & Engineering Priorities
 - **No hacks or workarounds:** Never solve issues with quick workarounds or hacks. Always choose the most correct, clean solution even if it requires a larger rework.

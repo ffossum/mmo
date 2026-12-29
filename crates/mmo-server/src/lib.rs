@@ -40,6 +40,10 @@ pub struct MmoServerConfig {
     pub zone_id: ZoneId,
     pub world_seed: u64,
     pub bind_addr: SocketAddr,
+    /// Additional public/advertised server addresses accepted during Netcode connect-token
+    /// validation when `bind_addr` differs from the address clients connect to (e.g. binding
+    /// `0.0.0.0:5000` in WSL2, Docker, or cloud VMs while clients connect via the host/public IP).
+    pub additional_expected_addresses: Vec<SocketAddr>,
     /// Netcode private signing key (configured via `MMO_NETCODE_KEY_HEX`; only falls back to
     /// `mmo_protocol::dev_auth::DEV_PRIVATE_KEY` when the `dev-auth` feature is enabled).
     pub private_key: [u8; 32],
@@ -55,6 +59,7 @@ impl MmoServerConfig {
             zone_id: ZoneId::new(1),
             world_seed: DEFAULT_WORLD_SEED,
             bind_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, DEFAULT_SERVER_PORT)),
+            additional_expected_addresses: Vec::new(),
             private_key,
             link_conditioner: None,
         }
@@ -166,6 +171,7 @@ fn spawn_server_endpoint(mut commands: Commands, config: Res<MmoServerConfig>) {
         protocol_id: PROTOCOL_ID,
         private_key: config.private_key,
         client_timeout_secs: NETCODE_CLIENT_TIMEOUT_SECS,
+        additional_expected_addresses: config.additional_expected_addresses.clone(),
         ..default()
     };
 
@@ -184,6 +190,7 @@ fn spawn_server_endpoint(mut commands: Commands, config: Res<MmoServerConfig>) {
     tracing::info!(
         zone_id = %config.zone_id,
         bind_addr = %config.bind_addr,
+        public_addrs = ?config.additional_expected_addresses,
         seed = config.world_seed,
         "starting headless zone server endpoint"
     );

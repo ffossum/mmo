@@ -41,6 +41,42 @@ fn main() {
     {
         config.bind_addr = parsed;
     }
+    if let Ok(public_str) = std::env::var("MMO_PUBLIC_ADDRS") {
+        for entry in public_str
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Ok(parsed) = entry.parse::<SocketAddr>()
+                && !config.additional_expected_addresses.contains(&parsed)
+            {
+                config.additional_expected_addresses.push(parsed);
+            }
+        }
+    }
+
+    // Optional CLI overrides: --bind <addr> --public-addr <addr> (repeatable)
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--bind" => {
+                if let Some(val) = args.next()
+                    && let Ok(parsed) = val.parse::<SocketAddr>()
+                {
+                    config.bind_addr = parsed;
+                }
+            }
+            "--public-addr" => {
+                if let Some(val) = args.next()
+                    && let Ok(parsed) = val.parse::<SocketAddr>()
+                    && !config.additional_expected_addresses.contains(&parsed)
+                {
+                    config.additional_expected_addresses.push(parsed);
+                }
+            }
+            _ => {}
+        }
+    }
 
     App::new()
         .add_plugins((

@@ -7,6 +7,26 @@ use thiserror::Error;
 
 use crate::movement::GameLayer;
 
+/// Strips Windows verbatim path prefixes (`\\?\UNC\...` -> `\\...`, `\\?\...` -> `...`)
+/// returned by `std::fs::canonicalize()` on Windows.
+///
+/// Win32 does not normalize forward slashes `/` to `\` in verbatim paths, so keeping `\\?\`
+/// breaks joining forward-slash asset paths (e.g. `"models/props/cave/cave.glb"`) in `mmo-sim`
+/// and Bevy's `FileAssetReader`—especially for a native Windows client reading from a WSL2
+/// workspace (`\\wsl.localhost\...`).
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path;
+    };
+    if let Some(unc_rest) = raw.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{unc_rest}"));
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    path
+}
+
 /// Resolves the workspace/runtime `assets/` directory as an **absolute** path.
 ///
 /// Returning an absolute path is critical because Bevy's `FileAssetReader` joins relative
@@ -15,18 +35,27 @@ use crate::movement::GameLayer;
 /// that `mmo-sim` (`.col.glb`) and `mmo-client` (`.glb`) always read from the exact same root.
 #[must_use]
 pub fn resolve_assets_dir() -> PathBuf {
-    let candidates = [
-        std::env::var_os("MMO_ASSETS_DIR").map(PathBuf::from),
-        std::env::current_dir().ok().map(|dir| dir.join("assets")),
-        std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(|dir| dir.join("assets"))),
-        Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets")),
-    ];
+    let mut candidates = Vec::new();
+    if let Some(env_dir) = std::env::var_os("MMO_ASSETS_DIR") {
+        candidates.push(PathBuf::from(env_dir));
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("assets"));
+    }
+    // Walk up from the executable (covers both packaged binaries next to `assets/` and
+    // cross-compiled binaries under `target/<triple>/<profile>/[deps]/` where compile-time
+    // `CARGO_MANIFEST_DIR` is a host path from another OS, e.g. WSL2 -> Windows).
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(6) {
+            candidates.push(ancestor.join("assets"));
+        }
+    }
+    candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets"));
 
-    for candidate in candidates.into_iter().flatten() {
+    for candidate in candidates {
         if candidate.is_dir() {
-            return candidate.canonicalize().unwrap_or(candidate);
+            let resolved = candidate.canonicalize().unwrap_or(candidate);
+            return strip_windows_verbatim_prefix(resolved);
         }
     }
 
@@ -297,4 +326,27 @@ pub fn spawn_trimesh_collider_at(
             transform,
         ))
         .id())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_windows_verbatim_prefix_handles_unc_drive_and_unix_paths() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(
+                r"\\?\UNC\wsl.localhost\Ubuntu\home\user\mmo\assets"
+            )),
+            PathBuf::from(r"\\wsl.localhost\Ubuntu\home\user\mmo\assets")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\C:\dev\mmo\assets")),
+            PathBuf::from(r"C:\dev\mmo\assets")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from("/home/user/mmo/assets")),
+            PathBuf::from("/home/user/mmo/assets")
+        );
+    }
 }
