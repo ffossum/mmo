@@ -24,7 +24,7 @@ Single source of truth for building, testing, and collaborating on this **Rust +
 crates/
   mmo-protocol/  # Domain IDs + shared lightyear 0.31 replicated components, inputs, channels
   mmo-sim/       # Shared headless Bevy + minimal avian3d spatial queries, terrain, 30 Hz step (NO render)
-  mmo-storage/   # (Phase 5+) Async repository traits + InMemoryStore + PostgresStore (sqlx)
+  mmo-storage/   # (Phase 8+) Async repository traits + InMemoryStore + PostgresStore (sqlx)
   mmo-server/    # Headless Bevy + lightyear Zone/Instance server binary (NO render/winit)
   mmo-client/    # Native desktop Bevy 3D + lightyear client (macOS, Windows, Linux)
 ```

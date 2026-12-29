@@ -69,47 +69,93 @@ Sequential, verifiable engineering phases evolving from a clean Rust/Bevy techni
 
 ---
 
-## [ ] Phase 4: Core Gameplay Vertical Slice (Single Zone)
-**Goal:** Build and iterate on the core moment-to-moment gameplay loop on a single Zone Server before adding PostgreSQL persistence and AOI—locking in the movement and combat style (e.g., tab-targeting vs. aimed action combat via experimentation) and validating cave/mesh geometry while preserving `CharacterId`, `ZoneId`, and `OwnershipEpoch` boundaries so state remains persistence- and handoff-ready (ADR-016, ADR-017).
+## [ ] Phase 4: Core Combat, NPCs & Static Mesh/Cave Geometry (Single Zone)
+**Goal:** Lock in the core moment-to-moment combat & movement loop (ADR-018) and static-mesh cave/overhang pipeline (ADR-019) on a single Zone Server while preserving `CharacterId`, `ZoneId`, and `OwnershipEpoch` boundaries so state remains persistence- and handoff-ready (ADR-016, ADR-017, ADR-020).
 **Dependencies:** Phase 3.
-**High-Level Scope (concrete implementation details investigated in `TASKS.md` when starting the phase):**
-- Evaluate and lock in the core movement/combat feel (including whether `lightyear_avian3d` lag compensation is needed for aimed attacks).
-- Core character stats, health/resources, abilities/cooldowns, and server-authoritative combat resolution keyed by `CharacterId` (in-memory until Phase 5).
-- Basic NPCs (spawning, aggro/combat, leashing, respawns) and minimal in-memory loot/inventory.
-- Geometry pipeline support for caves/overhangs and full static-mesh (`Collider::trimesh`) zone landscapes without requiring a heightmap.
+**High-Level Scope (concrete implementation details tracked in `TASKS.md`):**
+- Lock in the core movement/combat feel (high-angled free-cursor action combat, ADR-018) with server-authoritative stats, vitals, abilities/cooldowns, skillshots, and input buffering keyed by `CharacterId` (in-memory until Phase 8).
+- Server-authoritative NPCs (spawning, 3D LoS aggro, telegraphed attacks, leashing/evade, respawns).
+- Git LFS prepared-asset pipeline and headless `.col.glb` → `avian3d::Collider::trimesh` geometry support for caves, overhangs, and full static-mesh landscapes (ADR-019), validated with the real North Cave asset + automatic roof cutaway and indoor aiming.
 - Gate `DEV_PRIVATE_KEY` behind an explicit dev-only feature/module so production builds cannot accidentally ship a hardcoded signing key.
 **Definition of Done:**
 - `cargo fmt --all -- --check`
 - `cargo clippy --workspace --all-targets -- -D warnings`
-- `cargo test --workspace` passes automated server-authoritative combat, NPC, inventory, and cave/mesh collision tests.
-- Playable 2-client vertical slice verified on localhost (movement, combat against NPCs, loot/inventory, cave/mesh traversal).
+- `cargo test --workspace` passes automated server-authoritative combat, NPC aggro/leash/LoS, and cave/mesh collision & indoor-aiming tests.
+- Playable 2-client vertical slice verified on localhost (movement, combat against NPCs, cave/mesh traversal).
 
 ---
 
-## [ ] Phase 5: Persistence (`mmo-storage`), Spatial Interest Management (AOI) & Load Benchmark
-**Goal:** Persist the real Phase 4 gameplay state via trait-abstracted PostgreSQL storage (`InMemoryStore` + `PostgresStore`, skipping SQLite per ADR-015) with `OwnershipEpoch` fencing, and add spatial interest management (AOI) aligned with `lightyear`/`bevy_replicon` visibility across players, NPCs, and combat events—validated by a 100+ bot load harness against the real simulation loop (ADR-011, ADR-016, ADR-017).
+## [ ] Phase 5: Data-Driven Zone Manifests & Moving Platforms (Elevators & Ships)
+**Goal:** Replace hardcoded zone layout with shared plain-text zone manifests and implement deterministic, latency-resilient moving platforms & transports (elevators, lifts, and WoW-style ships) across `mmo-protocol`, `mmo-sim`, `mmo-server`, and `mmo-client` before persistence and multi-zone handoff (ADR-020).
 **Dependencies:** Phase 4.
 **High-Level Scope (detailed in `TASKS.md` when Phase 5 starts):**
-- `crates/mmo-storage`: async repository traits with `OwnershipEpoch` fencing, normalized `accounts` + `characters` (+ inventory/state) schema keyed by `CharacterId`, `InMemoryStore`, `PostgresStore` (`sqlx`), and local dev PostgreSQL setup.
+- Shared plain-text zone manifest (`.ron`/`.toml`) declaring terrain source, static `.glb`/`.col.glb` props, client lights, NPC spawns, and moving platform routes—loaded identically by `mmo-sim`, `mmo-server`, and `mmo-client`.
+- Tick-deterministic kinematic platform paths in `mmo-sim` (`(TransportId, SimTick) -> Transform`) so server, client prediction, and rollback never drift.
+- Transport-relative `CharacterState` (`standing_on: Option<TransportId>` + local coordinates/yaw) and transport-local remote interpolation (`lerp_character_state`) so players stand solidly on moving elevators and ships under simulated latency without sliding or rubberbanding.
+- Kinematic boarding/disembarking, jumping off moving platforms, idle-sleep handling while riding, multi-deck/cutaway aiming compatibility, and `LinkConditioner` integration tests.
+**Definition of Done:**
+- `cargo fmt --all -- --check`
+- `cargo clippy --workspace --all-targets -- -D warnings`
+- `cargo test --workspace` passes deterministic platform carry, boarding/disembarking, jump-off, and `LinkConditioner` moving-ship convergence tests.
+- Live 2-client localhost smoke test riding both an elevator and a moving ship together with zero visual sliding or jitter.
+
+---
+
+## [ ] Phase 6: Headless 3D NavMesh Pathfinding & NPC Navigation
+**Goal:** Give server-authoritative NPCs true 3D obstacle-aware navigation across terrain, caves, overhangs, pillars, and docks without pulling any GPU or render dependencies into `mmo-server` (ADR-020).
+**Dependencies:** Phase 5.
+**High-Level Scope (detailed in `TASKS.md` when Phase 6 starts):**
+- Headless 3D NavMesh generation/loading from zone static collision geometry (heightfield + `.col.glb` meshes) integrated into `mmo-server` (zero `bevy_render`/`bevy_winit` deps).
+- Replace straight-line NPC chase/evade steering with multi-waypoint 3D pathfinding that routes cleanly around walls, pillars, and cave entrances, plus reliable unreachable-target detection & evade fallback.
+- Automated headless navigation tests covering chasing around plaza obstacles, routing out of/into the North Cave, and evading home cleanly.
+**Definition of Done:**
+- `cargo fmt --all -- --check`
+- `cargo clippy --workspace --all-targets -- -D warnings`
+- `cargo test --workspace` passes headless 3D NavMesh generation and NPC obstacle/cave pathfinding tests.
+- `cargo tree -p mmo-server` confirms strictly headless build (no `bevy_render` / `bevy_winit`).
+
+---
+
+## [ ] Phase 7: Items, Loot & Inventory
+**Goal:** Implement the complete in-memory item, loot, and inventory loop keyed by `CharacterId` (cleanly serializable for Phase 8 PostgreSQL storage) before finalizing the `mmo-storage` schema (ADR-017, ADR-020).
+**Dependencies:** Phase 6.
+**High-Level Scope (detailed in `TASKS.md` when Phase 7 starts):**
+- Data-driven item definitions, stack rules, and basic equipment/stat modifiers.
+- Server-authoritative NPC loot tables, world loot drops / corpse interaction, and loot ownership/pickup validation.
+- `CharacterId`-keyed player inventory bags and equipment slots with strict server authority and anti-duplication invariants.
+- Client loot window, inventory bag UI, item tooltips, and automated server-authoritative loot/inventory integration tests.
+**Definition of Done:**
+- `cargo fmt --all -- --check`
+- `cargo clippy --workspace --all-targets -- -D warnings`
+- `cargo test --workspace` passes loot drop, pickup, bag management, equipment stat, and anti-duplication/authority tests.
+- Live 2-client smoke test looting defeated NPCs, equipping/moving items, and verifying server authority.
+
+---
+
+## [ ] Phase 8: Persistence (`mmo-storage`), Spatial Interest Management (AOI) & Load Benchmark
+**Goal:** Persist the real Phase 4–7 gameplay state via trait-abstracted PostgreSQL storage (`InMemoryStore` + `PostgresStore`, skipping SQLite per ADR-015) with `OwnershipEpoch` fencing, add spatial interest management (AOI) across players, NPCs, loot, combat events, and transports, and validate scalability & aimed-combat latency under load (ADR-011, ADR-016, ADR-017, ADR-020).
+**Dependencies:** Phase 7.
+**High-Level Scope (detailed in `TASKS.md` when Phase 8 starts):**
+- `crates/mmo-storage`: async repository traits with `OwnershipEpoch` fencing, normalized `accounts` + `characters` + `inventory`/`equipment` schema keyed by `CharacterId` (including safe logout fallback if standing on a moving transport), `InMemoryStore`, `PostgresStore` (`sqlx`), and local dev PostgreSQL setup.
 - Non-blocking persistence integration in `mmo-server` (load on connect, periodic dirty checkpointing, disconnect/shutdown flush without blocking the 30 Hz loop).
-- Spatial AOI & visible-entity budgeting integrated with `lightyear`/`bevy_replicon` per-client visibility (working together with `set_if_neq` idle suppression across players, NPCs, and combat events).
-- Headless 100+ bot load-test harness benchmarking server tick duration with a realistic mix of moving, idle, and combat-active entities.
+- Spatial AOI & visible-entity budgeting integrated with `lightyear`/`bevy_replicon` per-client visibility (working together with `set_if_neq` idle suppression across players, NPCs, loot, combat events, and transports).
+- Headless 100+ bot load-test harness benchmarking server tick duration with a realistic mix of moving, idle, and combat-active entities, plus a `100–150 ms` RTT `LinkConditioner` aimed-combat evaluation to decide whether `lightyear_avian3d` lag compensation is needed.
 **Definition of Done:**
 - `cargo fmt --all -- --check`
 - `cargo clippy --workspace --all-targets -- -D warnings`
 - `cargo test -p mmo-storage` passes CRUD + `OwnershipEpoch` stale-write rejection tests against `InMemoryStore` (always) and `PostgresStore` (when `DATABASE_URL` is configured).
-- `cargo test -p mmo-server` passes reconnect persistence (position, stats, inventory) and AOI visibility culling tests.
+- `cargo test -p mmo-server` passes reconnect persistence (position, stats, inventory/equipment) and AOI visibility culling tests.
 - Load harness runs 100 headless bots on localhost while keeping server p95 tick time `< 16 ms` (under half the 33.3 ms budget).
 
 ---
 
-## [ ] Phase 6: Multi-Zone Distributed Handoff Prototype
-**Goal:** Validate the distributed-zones architecture (ADR-001, ADR-011) with real gameplay state: run two adjacent `mmo-server` zones separated by a non-combat transition corridor with cross-border ghost visibility and `OwnershipEpoch`-fenced seamless client handoff.
-**Dependencies:** Phase 5.
-**High-Level Scope (detailed in `TASKS.md` when Phase 6 starts):**
+## [ ] Phase 9: Multi-Zone Distributed Handoff Prototype
+**Goal:** Validate the distributed-zones architecture (ADR-001, ADR-011) with real gameplay state: run two adjacent `mmo-server` zones (loaded via Phase 5 zone manifests) separated by a non-combat transition corridor with cross-border ghost visibility, `OwnershipEpoch`-fenced seamless client handoff, and cross-zone ship/transport handoff validation.
+**Dependencies:** Phase 8.
+**High-Level Scope (detailed in `TASKS.md` when Phase 9 starts):**
 - Zone-local `(ZoneId, Vec3)` coordinate boundaries and non-combat transition corridors.
 - Inter-zone messaging for read-only border ghost visibility and atomic `OwnershipEpoch`-fenced entity transfer (carrying full persisted/active gameplay state).
-- Reliable client handoff flow switching `lightyear` Netcode sessions cleanly between Zone Servers.
+- Reliable client handoff flow switching `lightyear` Netcode sessions cleanly between Zone Servers (both walking across a border corridor and riding a cross-zone ship).
 - Automated multi-process integration test verifying border ghost observation and seamless crossing.
 **Definition of Done:**
 - `cargo fmt --all -- --check`
@@ -118,11 +164,12 @@ Sequential, verifiable engineering phases evolving from a clean Rust/Bevy techni
 
 ---
 
-## [ ] Phase 7+: Production Realm Evolution
-**Goal:** Evolve the validated gameplay and distributed-zone foundation into a full Classic WoW–inspired realm.
-**Dependencies:** Phase 6.
+## [ ] Phase 10+: Production Realm Evolution
+**Goal:** Evolve the validated gameplay, transport, navigation, and distributed-zone foundation into a full Classic WoW–inspired realm.
+**Dependencies:** Phase 9.
 **Planned Areas (each scoped into `TASKS.md` when started):**
 - **Real-Time Broker & Fleet Coordination:** Introduce a single real-time broker (candidate options: **Valkey** or **NATS** — decision deferred until needed per ADR-016) for zone registry, presence, session handoff coordination, and pub/sub.
 - **Instance Servers & Portal Transfers:** On-demand dungeon/raid headless Bevy processes with explicit atomic portal transfers.
 - **Auth, Character Select & Realm Services:** Out-of-band services for login/session minting, character management, cross-zone chat, parties/raids, guilds, mail, and transactional Auction House (transport protocol TBD — e.g., HTTPS/JSON, gRPC, or WebSockets).
-- **World Content & Asset Pipeline:** Authoring/loading multi-zone terrain, caves, interiors, and full-mesh landscapes shared cleanly between `mmo-sim` and `mmo-client`.
+- **Class Kits & Progression:** Class-specific combat kits (melee combos, dodge rolls, active blocks deferred in ADR-018), XP/leveling, ability unlocks, and quest/dialogue systems.
+- **Character Art, Animation & Audio:** Replace geometric capsules with rigged `.glb` characters & skeletal animations from `mmo-assets` (ADR-019), add sound effects/ambience, and expand multi-zone world content & streaming.

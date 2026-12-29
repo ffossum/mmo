@@ -143,3 +143,13 @@ Concise log of major architectural decisions and non-obvious constraints so futu
   3. Add the pure-Rust `gltf` crate (`default-features = false`, `features = ["utils"]`) to `mmo-sim` to parse `.col.glb` node hierarchies and triangle meshes directly into `avian3d::Collider::trimesh` with **zero** `bevy_render`/`bevy_winit` dependencies.
 - **Rationale:** Preserves reproducible builds (matching code + meshes + colliders in every commit), avoids raw-art git bloat, avoids physics snagging on high-poly visual geometry, keeps `mmo-server` strictly headless and lean, and unlocks caves, overhangs, and 100% static-mesh landscapes (ADR-016).
 - **Reference:** [docs/ASSET_PIPELINE.md](./docs/ASSET_PIPELINE.md).
+
+### ADR-020: Roadmap Restructuring — Moving Platforms & Zone Manifests (Phase 5), 3D NavMesh (Phase 6), and Items/Loot/Inventory (Phase 7) Before Persistence (Phase 8)
+- **Date:** 2026-12-27
+- **Status:** Accepted
+- **Decision:** Refine `PLAN.md` to split and sequence three dedicated gameplay/world phases between Phase 4 (Core Combat, NPCs & Static Mesh/Cave Geometry) and Persistence/AOI (now Phase 8):
+  1. **Phase 5 — Data-Driven Zone Manifests & Moving Platforms (Elevators & Ships):** Move hardcoded prop/light/spawn placement into shared plain-text zone manifests (`.ron`/`.toml`) and implement tick-deterministic kinematic platforms + transport-relative `CharacterState` & interpolation in `mmo-protocol` / `mmo-sim`.
+  2. **Phase 6 — Headless 3D NavMesh Pathfinding & NPC Navigation:** Replace straight-line NPC steering with headless 3D NavMesh pathfinding generated from static zone collision geometry (heightfield + `.col.glb` caves/obstacles) in `mmo-server`.
+  3. **Phase 7 — Items, Loot & Inventory:** Move loot drops, item definitions, bags, and basic equipment out of Phase 4 into a dedicated phase ahead of Persistence.
+  4. **Phase 8 — Persistence (`mmo-storage`), Spatial AOI & Load Benchmark** (followed by **Phase 9 — Multi-Zone Handoff**, including cross-zone ship/transport handoff, and **Phase 10+ — Production Realm Evolution**).
+- **Rationale:** Moving platforms alter `CharacterState` (transport-relative coords and logout fallback), NavMesh navigation makes cave/obstacle NPC combat solid immediately after static meshes & platforms, and finishing Items/Loot/Inventory before `mmo-storage` lets the initial PostgreSQL schema capture complete character state in one clean pass (consistent with ADR-017).
