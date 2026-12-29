@@ -84,11 +84,15 @@ impl ClientCombatOutbox {
     }
 }
 
-/// Headless-safe inbound feed of authoritative `CombatEvent`s and `ActionError`s from the server.
+/// Headless-safe Bevy `Message` emitted for every authoritative `CombatEvent` received from the
+/// server so VFX, floating combat numbers, and logs consume events reliably regardless of `Update`
+/// system ordering.
+#[derive(Message, Debug, Clone, Copy)]
+pub struct IncomingCombatEvent(pub CombatEvent);
+
+/// Headless-safe inbound feed of rolling combat history and latest action error from the server.
 #[derive(Resource, Debug, Default)]
 pub struct ClientCombatFeed {
-    /// Events received during the current frame (consumed by VFX / UI log systems).
-    pub frame_events: Vec<CombatEvent>,
     /// Bounded rolling history of recent combat events.
     pub history: VecDeque<CombatEvent>,
     /// Latest server action error and remaining display time (seconds).
@@ -97,7 +101,6 @@ pub struct ClientCombatFeed {
 
 impl ClientCombatFeed {
     pub fn clear(&mut self) {
-        self.frame_events.clear();
         self.history.clear();
         self.last_error = None;
     }
@@ -147,6 +150,7 @@ impl Plugin for MmoClientNetPlugin {
         .init_resource::<PendingInitialConnect>()
         .init_resource::<ClientCombatOutbox>()
         .init_resource::<ClientCombatFeed>()
+        .add_message::<IncomingCombatEvent>()
         .add_systems(
             FixedPreUpdate,
             write_local_client_input.in_set(InputSystems::WriteClientInputs),
@@ -282,11 +286,10 @@ fn receive_server_welcome(
 fn receive_combat_messages(
     time: Res<Time>,
     mut feed: ResMut<ClientCombatFeed>,
+    mut ev_writer: MessageWriter<IncomingCombatEvent>,
     mut event_rxs: Query<&mut MessageReceiver<CombatEvent>, With<ClientConnectionEntity>>,
     mut error_rxs: Query<&mut MessageReceiver<ActionError>, With<ClientConnectionEntity>>,
 ) {
-    feed.frame_events.clear();
-
     if let Some((_, ref mut ttl)) = feed.last_error {
         *ttl -= time.delta_secs();
         if *ttl <= 0.0 {
@@ -296,7 +299,7 @@ fn receive_combat_messages(
 
     for mut event_rx in &mut event_rxs {
         for ev in event_rx.receive() {
-            feed.frame_events.push(ev);
+            ev_writer.write(IncomingCombatEvent(ev));
             feed.history.push_back(ev);
             while feed.history.len() > 32 {
                 feed.history.pop_front();

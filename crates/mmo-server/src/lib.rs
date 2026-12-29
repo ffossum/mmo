@@ -21,9 +21,7 @@ use mmo_sim::{DEFAULT_WORLD_SEED, MmoSimPlugin, PendingInput, SimSet, WorldTerra
 use crate::character_state::{
     ActiveCharacterIdentity, InMemoryCharacterRegistry, sync_active_character_snapshots,
 };
-use crate::combat::{
-    IncomingCombatCommands, ServerCombatState, drain_client_combat_messages, process_combat_tick,
-};
+use crate::combat::{CombatSet, ServerCombatPlugin, ServerCombatState};
 use crate::npcs::{drive_npc_ai_movement, spawn_zone_npcs};
 
 /// Wake-up interval for the headless server's main Bevy schedule (UDP I/O, pings, and messages).
@@ -131,29 +129,22 @@ impl Plugin for MmoServerPlugin {
         })
         .add_plugins(MmoProtocolPlugin)
         .add_plugins(MmoSimPlugin { world_seed })
+        .add_plugins(ServerCombatPlugin)
         .insert_resource(ReplicationMetadata::new(sim_tick_duration()))
         .insert_resource(self.config.clone())
         .init_resource::<ServerBoundAddr>()
         .init_resource::<ServerIdAllocator>()
         .init_resource::<InMemoryCharacterRegistry>()
-        .init_resource::<IncomingCombatCommands>()
         .add_systems(Startup, (spawn_server_endpoint, spawn_zone_npcs))
-        .add_systems(
-            Update,
-            (
-                record_bound_addr,
-                handle_client_hellos,
-                drain_client_combat_messages,
-            ),
-        )
+        .add_systems(Update, (record_bound_addr, handle_client_hellos))
         .add_systems(
             FixedUpdate,
             (apply_network_inputs, drive_npc_ai_movement).in_set(SimSet::Input),
         )
         .add_systems(
             FixedUpdate,
-            (process_combat_tick, sync_active_character_snapshots)
-                .chain()
+            sync_active_character_snapshots
+                .after(CombatSet::Lifecycle)
                 .in_set(SimSet::PostStep),
         )
         .add_systems(PostUpdate, sync_active_character_snapshots)
