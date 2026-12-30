@@ -400,20 +400,169 @@ fn update_debug_ghost_visuals(
     }
 }
 
+type LiveSimEntityFilter = Or<(With<Predicted>, With<Interpolated>)>;
+
+/// Despawns visual rigs only when their owning `Predicted`/`Interpolated` entity is gone,
+/// never on transient `CharacterState` removals from `lightyear_interpolation`'s history buffer.
+/// Also clears any stale `HasVisualRig` whose target visual no longer exists.
 fn cleanup_orphaned_visuals(
     mut commands: Commands,
-    sim_entities: Query<(), With<CharacterState>>,
+    live_sim_entities: Query<(), LiveSimEntityFilter>,
+    rigs_on_sim: Query<(Entity, &HasVisualRig)>,
     visuals: Query<(Entity, &CharacterVisual)>,
     ghosts: Query<(Entity, &DebugGhostVisual)>,
 ) {
     for (visual_entity, visual) in &visuals {
-        if sim_entities.get(visual.sim_entity).is_err() {
+        if live_sim_entities.get(visual.sim_entity).is_err() {
             commands.entity(visual_entity).despawn();
         }
     }
     for (ghost_entity, ghost) in &ghosts {
-        if sim_entities.get(ghost.sim_entity).is_err() {
+        if live_sim_entities.get(ghost.sim_entity).is_err() {
             commands.entity(ghost_entity).despawn();
         }
+    }
+    for (sim_entity, rig) in &rigs_on_sim {
+        if visuals.get(rig.0).is_err() {
+            commands.entity(sim_entity).remove::<HasVisualRig>();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::IncomingCombatEvent;
+    use bevy::animation::AnimationPlugin;
+    use bevy::gltf::GltfPlugin;
+    use bevy::image::ImagePlugin;
+    use bevy::mesh::MeshPlugin;
+    use bevy::world_serialization::WorldSerializationPlugin;
+
+    fn build_visuals_test_app() -> App {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            AssetPlugin {
+                file_path: mmo_sim::resolve_assets_dir().to_string_lossy().into_owned(),
+                ..default()
+            },
+            WorldSerializationPlugin,
+            MeshPlugin,
+            ImagePlugin::default(),
+            GltfPlugin::default(),
+            AnimationPlugin,
+        ))
+        .init_asset::<StandardMaterial>()
+        .init_resource::<DebugHudState>()
+        .add_message::<IncomingCombatEvent>()
+        .add_plugins(CharacterVisualsPlugin);
+        app.finish();
+        app.cleanup();
+        app
+    }
+
+    #[test]
+    fn interpolated_visual_survives_transient_character_state_removal_and_cleans_up_on_despawn() {
+        let mut app = build_visuals_test_app();
+        app.update();
+
+        let initial_pos = Vec3::new(4.0, 0.92, -6.0);
+        let npc_entity = app
+            .world_mut()
+            .spawn((
+                Interpolated,
+                CharacterState {
+                    position: initial_pos,
+                    grounded: true,
+                    ..Default::default()
+                },
+                PlayerAppearance {
+                    display_name: "Training Dummy".to_string(),
+                    archetype: "training_dummy".to_string(),
+                    color_rgba: [0.85, 0.72, 0.42, 1.0],
+                },
+            ))
+            .id();
+
+        app.update();
+        let visual_entity = app
+            .world()
+            .get::<HasVisualRig>(npc_entity)
+            .expect("NPC visual rig must spawn")
+            .0;
+        assert!(app.world().get::<CharacterVisual>(visual_entity).is_some());
+
+        // Simulate `lightyear_interpolation` temporarily removing `CharacterState` when the
+        // interpolation timeline steps behind the oldest retained history keyframe.
+        app.world_mut()
+            .entity_mut(npc_entity)
+            .remove::<CharacterState>();
+        app.update();
+        app.update();
+
+        assert!(
+            app.world().get::<CharacterVisual>(visual_entity).is_some(),
+            "NPC visual must NOT be despawned on transient CharacterState removal"
+        );
+
+        // Once `lightyear` re-inserts `CharacterState`, the existing visual tracks updates cleanly.
+        let moved_pos = Vec3::new(5.5, 0.92, -6.0);
+        app.world_mut()
+            .entity_mut(npc_entity)
+            .insert(CharacterState {
+                position: moved_pos,
+                grounded: true,
+                ..Default::default()
+            });
+        app.update();
+        let tf = app
+            .world()
+            .get::<Transform>(visual_entity)
+            .expect("visual transform still exists");
+        assert_eq!(tf.translation, moved_pos);
+
+        // Actually despawning the replicated entity cleans up its visual rig.
+        app.world_mut().entity_mut(npc_entity).despawn();
+        app.update();
+        assert!(
+            app.world().get_entity(visual_entity).is_err(),
+            "visual rig must despawn when its owning entity despawns"
+        );
+    }
+
+    #[test]
+    fn stale_has_visual_rig_self_heals_if_visual_is_missing() {
+        let mut app = build_visuals_test_app();
+        app.update();
+
+        let npc_entity = app
+            .world_mut()
+            .spawn((
+                Interpolated,
+                CharacterState::standing_at(2.0, 0.0, -3.0, 0.0),
+                PlayerAppearance {
+                    display_name: "Hostile Mob".to_string(),
+                    archetype: "hostile_npc".to_string(),
+                    color_rgba: [0.85, 0.25, 0.20, 1.0],
+                },
+            ))
+            .id();
+
+        app.update();
+        let first_visual = app.world().get::<HasVisualRig>(npc_entity).unwrap().0;
+
+        // Simulate visual entity unexpectedly disappearing while HasVisualRig remains.
+        app.world_mut().entity_mut(first_visual).despawn();
+        app.update(); // cleanup removes stale HasVisualRig
+        app.update(); // spawn_missing_character_visuals respawns fresh rig
+
+        let healed_visual = app
+            .world()
+            .get::<HasVisualRig>(npc_entity)
+            .expect("missing rig must self-heal")
+            .0;
+        assert_ne!(healed_visual, first_visual);
+        assert!(app.world().get::<CharacterVisual>(healed_visual).is_some());
     }
 }
