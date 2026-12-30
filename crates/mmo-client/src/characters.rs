@@ -6,6 +6,10 @@ use mmo_protocol::{
 };
 use mmo_sim::SimSet;
 
+use crate::character_anim::{
+    PendingPlayerRigSetup, PlayerAnimationPlugin, PlayerCharacterAssets,
+    player_model_local_transform,
+};
 use crate::hud::DebugHudState;
 use crate::transports::{RenderedTransportPoses, TransportVisualSet};
 
@@ -18,6 +22,9 @@ const ROLLBACK_OFFSET_THRESHOLD: f32 = 0.04;
 pub struct CharacterVisual {
     pub sim_entity: Entity,
     pub is_local: bool,
+    /// `true` for rigged `.glb` humanoid characters (death animated via `Death01` clip);
+    /// `false` for geometric capsule NPCs (death tips the capsule onto the ground).
+    pub uses_skeletal_rig: bool,
     pub prev_pos: Vec3,
     pub curr_pos: Vec3,
     pub prev_yaw: f32,
@@ -53,24 +60,25 @@ pub struct CharacterVisualsPlugin;
 
 impl Plugin for CharacterVisualsPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(
-            FixedUpdate,
-            capture_predicted_visual_step
-                .in_set(SimSet::PostStep)
-                .run_if(not(is_in_rollback)),
-        )
-        .add_systems(
-            Update,
-            (
-                spawn_missing_character_visuals,
-                update_character_visuals,
-                update_debug_ghost_visuals,
-                cleanup_orphaned_visuals,
+        app.add_plugins(PlayerAnimationPlugin)
+            .add_systems(
+                FixedUpdate,
+                capture_predicted_visual_step
+                    .in_set(SimSet::PostStep)
+                    .run_if(not(is_in_rollback)),
             )
-                .chain()
-                .in_set(CharacterVisualSet)
-                .after(TransportVisualSet),
-        );
+            .add_systems(
+                Update,
+                (
+                    spawn_missing_character_visuals,
+                    update_character_visuals,
+                    update_debug_ghost_visuals,
+                    cleanup_orphaned_visuals,
+                )
+                    .chain()
+                    .in_set(CharacterVisualSet)
+                    .after(TransportVisualSet),
+            );
     }
 }
 
@@ -80,6 +88,7 @@ type NewInterpolatedFilter = (With<Interpolated>, Without<HasVisualRig>);
 
 fn spawn_missing_character_visuals(
     mut commands: Commands,
+    player_assets: Option<Res<PlayerCharacterAssets>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     new_predicted: Query<NewCharacterItem<'_>, NewPredictedFilter>,
@@ -89,99 +98,136 @@ fn spawn_missing_character_visuals(
                          state: &CharacterState,
                          appearance: Option<&PlayerAppearance>,
                          is_local: bool| {
-        let [r, g, b, a] = appearance
+        let color_rgba = appearance
             .map(|ap| ap.color_rgba)
             .unwrap_or([0.25, 0.65, 0.95, 1.0]);
+        let [r, g, b, a] = color_rgba;
 
         let archetype = appearance
             .map(|ap| ap.archetype.as_str())
             .unwrap_or("player_capsule");
 
-        let body_mesh = meshes.add(Capsule3d::new(CHARACTER_RADIUS, CHARACTER_CYLINDER_LENGTH));
-        let body_mat = materials.add(StandardMaterial {
-            base_color: Color::srgba(r, g, b, a),
-            perceptual_roughness: 0.45,
-            metallic: 0.08,
-            ..default()
-        });
+        let is_playable_character = !matches!(archetype, "hostile_npc" | "training_dummy");
+        let use_skeletal_rig = is_playable_character && player_assets.is_some();
 
-        // Dark facing visor on the front (-Z) so character heading is immediately obvious.
-        let visor_mesh = meshes.add(Cuboid::new(0.42, 0.16, 0.22));
-        let visor_color = if archetype == "hostile_npc" {
-            Color::srgb(0.95, 0.25, 0.12)
+        let visual_comp = CharacterVisual {
+            sim_entity,
+            is_local,
+            uses_skeletal_rig: use_skeletal_rig,
+            prev_pos: state.position,
+            curr_pos: state.position,
+            prev_yaw: state.yaw,
+            curr_yaw: state.yaw,
+            prev_standing_on: state.standing_on,
+            curr_standing_on: state.standing_on,
+            prev_local_pos: state.transport_local_pos,
+            curr_local_pos: state.transport_local_pos,
+            prev_local_yaw: state.transport_local_yaw,
+            curr_local_yaw: state.transport_local_yaw,
+            visual_offset: Vec3::ZERO,
+            last_rendered_pos: state.position,
+        };
+
+        let root_transform = Transform::from_translation(state.position)
+            .with_rotation(Quat::from_rotation_y(state.yaw));
+
+        let visual_root = if let Some(ref assets) = player_assets
+            && is_playable_character
+        {
+            commands
+                .spawn((
+                    Name::new(if is_local {
+                        "LocalCharacterVisual"
+                    } else {
+                        "RemoteCharacterVisual"
+                    }),
+                    visual_comp,
+                    root_transform,
+                    Visibility::default(),
+                ))
+                .with_children(|parent| {
+                    parent.spawn((
+                        Name::new("PlayerCharacterModel"),
+                        PendingPlayerRigSetup {
+                            sim_entity,
+                            color_rgba,
+                        },
+                        WorldAssetRoot(assets.scene.clone()),
+                        player_model_local_transform(),
+                    ));
+                })
+                .id()
         } else {
-            Color::srgb(0.10, 0.12, 0.16)
-        };
-        let visor_mat = materials.add(StandardMaterial {
-            base_color: visor_color,
-            perceptual_roughness: 0.25,
-            metallic: 0.2,
-            ..default()
-        });
+            let body_mesh = meshes.add(Capsule3d::new(CHARACTER_RADIUS, CHARACTER_CYLINDER_LENGTH));
+            let body_mat = materials.add(StandardMaterial {
+                base_color: Color::srgba(r, g, b, a),
+                perceptual_roughness: 0.45,
+                metallic: 0.08,
+                ..default()
+            });
 
-        // Distinct silhouette accents: crossbeam arms for Training Dummy, pauldrons for Hostile NPCs,
-        // backpack for Players.
-        let accent_mesh = match archetype {
-            "training_dummy" => meshes.add(Cuboid::new(1.5, 0.18, 0.18)),
-            "hostile_npc" => meshes.add(Cuboid::new(1.05, 0.28, 0.34)),
-            _ => meshes.add(Cuboid::new(0.46, 0.50, 0.18)),
-        };
-        let accent_transform = match archetype {
-            "training_dummy" => Transform::from_xyz(0.0, 0.26, 0.0),
-            "hostile_npc" => Transform::from_xyz(0.0, 0.32, 0.02),
-            _ => Transform::from_xyz(0.0, 0.08, 0.36),
-        };
-        let accent_mat = materials.add(StandardMaterial {
-            base_color: if archetype == "training_dummy" {
-                Color::srgb(0.48, 0.32, 0.18)
+            // Dark facing visor on the front (-Z) so character heading is immediately obvious.
+            let visor_mesh = meshes.add(Cuboid::new(0.42, 0.16, 0.22));
+            let visor_color = if archetype == "hostile_npc" {
+                Color::srgb(0.95, 0.25, 0.12)
             } else {
-                Color::srgb(r * 0.55, g * 0.55, b * 0.55)
-            },
-            perceptual_roughness: 0.7,
-            ..default()
-        });
+                Color::srgb(0.10, 0.12, 0.16)
+            };
+            let visor_mat = materials.add(StandardMaterial {
+                base_color: visor_color,
+                perceptual_roughness: 0.25,
+                metallic: 0.2,
+                ..default()
+            });
 
-        let visual_root = commands
-            .spawn((
-                Name::new(if is_local {
-                    "LocalCharacterVisual"
+            // Distinct silhouette accents: crossbeam arms for Training Dummy, pauldrons for Hostile NPCs,
+            // backpack for fallback capsule players.
+            let accent_mesh = match archetype {
+                "training_dummy" => meshes.add(Cuboid::new(1.5, 0.18, 0.18)),
+                "hostile_npc" => meshes.add(Cuboid::new(1.05, 0.28, 0.34)),
+                _ => meshes.add(Cuboid::new(0.46, 0.50, 0.18)),
+            };
+            let accent_transform = match archetype {
+                "training_dummy" => Transform::from_xyz(0.0, 0.26, 0.0),
+                "hostile_npc" => Transform::from_xyz(0.0, 0.32, 0.02),
+                _ => Transform::from_xyz(0.0, 0.08, 0.36),
+            };
+            let accent_mat = materials.add(StandardMaterial {
+                base_color: if archetype == "training_dummy" {
+                    Color::srgb(0.48, 0.32, 0.18)
                 } else {
-                    "RemoteCharacterVisual"
-                }),
-                CharacterVisual {
-                    sim_entity,
-                    is_local,
-                    prev_pos: state.position,
-                    curr_pos: state.position,
-                    prev_yaw: state.yaw,
-                    curr_yaw: state.yaw,
-                    prev_standing_on: state.standing_on,
-                    curr_standing_on: state.standing_on,
-                    prev_local_pos: state.transport_local_pos,
-                    curr_local_pos: state.transport_local_pos,
-                    prev_local_yaw: state.transport_local_yaw,
-                    curr_local_yaw: state.transport_local_yaw,
-                    visual_offset: Vec3::ZERO,
-                    last_rendered_pos: state.position,
+                    Color::srgb(r * 0.55, g * 0.55, b * 0.55)
                 },
-                Mesh3d(body_mesh),
-                MeshMaterial3d(body_mat),
-                Transform::from_translation(state.position)
-                    .with_rotation(Quat::from_rotation_y(state.yaw)),
-            ))
-            .with_children(|parent| {
-                parent.spawn((
-                    Mesh3d(visor_mesh),
-                    MeshMaterial3d(visor_mat),
-                    Transform::from_xyz(0.0, 0.42, -0.34),
-                ));
-                parent.spawn((
-                    Mesh3d(accent_mesh),
-                    MeshMaterial3d(accent_mat),
-                    accent_transform,
-                ));
-            })
-            .id();
+                perceptual_roughness: 0.7,
+                ..default()
+            });
+
+            commands
+                .spawn((
+                    Name::new(if is_local {
+                        "LocalCharacterVisual"
+                    } else {
+                        "RemoteCharacterVisual"
+                    }),
+                    visual_comp,
+                    Mesh3d(body_mesh),
+                    MeshMaterial3d(body_mat),
+                    root_transform,
+                ))
+                .with_children(|parent| {
+                    parent.spawn((
+                        Mesh3d(visor_mesh),
+                        MeshMaterial3d(visor_mat),
+                        Transform::from_xyz(0.0, 0.42, -0.34),
+                    ));
+                    parent.spawn((
+                        Mesh3d(accent_mesh),
+                        MeshMaterial3d(accent_mat),
+                        accent_transform,
+                    ));
+                })
+                .id()
+        };
 
         commands
             .entity(sim_entity)
@@ -324,8 +370,9 @@ fn update_character_visuals(
         };
 
         let mut rot = Quat::from_rotation_y(yaw);
-        if is_dead {
-            // Lay collapsed on the ground when defeated.
+        if is_dead && !visual.uses_skeletal_rig {
+            // Lay geometric NPC capsules collapsed on the ground when defeated
+            // (rigged characters play their `Death01` skeletal animation instead).
             pos.y -= 0.52;
             rot *= Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
         }

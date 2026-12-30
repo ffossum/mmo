@@ -1,4 +1,5 @@
 pub mod camera;
+pub mod character_anim;
 pub mod characters;
 pub mod combat_ui;
 pub mod combat_vfx;
