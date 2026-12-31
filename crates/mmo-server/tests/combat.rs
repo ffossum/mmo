@@ -510,20 +510,19 @@ fn npc_leashes_evades_to_full_hp_and_respawns_after_death() {
 
     let terrain = server.world().resource::<WorldTerrainConfig>().clone();
 
-    // Locate Kobold Scout (home at x=15, z=-10, aggro=9m, leash=26m).
-    let (kobold_entity, kobold_home) = {
+    // Locate Timber Wolf (home on west hills at x=-22, z=-6, aggro=10m, leash=26m).
+    let (wolf_entity, wolf_home) = {
         let world = server.world_mut();
         let mut q = world.query::<(Entity, &PlayerAppearance, &NpcBrain)>();
         q.iter(world)
-            .find(|(_, app, _)| app.display_name == "Kobold Scout")
+            .find(|(_, app, _)| app.display_name == "Timber Wolf")
             .map(|(e, _, brain)| (e, brain.home_position))
-            .expect("Kobold Scout spawned")
+            .expect("Timber Wolf spawned")
     };
 
-    // Spawn player nearby within Kobold Scout's aggro radius & clear LoS.
-    let start_y = terrain.sample_height(kobold_home.x, kobold_home.z + 5.0);
-    let player_start =
-        CharacterState::standing_at(kobold_home.x, start_y, kobold_home.z + 5.0, 0.0);
+    // Spawn player nearby within Timber Wolf's aggro radius & clear LoS (west hills).
+    let start_y = terrain.sample_height(wolf_home.x, wolf_home.z - 5.0);
+    let player_start = CharacterState::standing_at(wolf_home.x, start_y, wolf_home.z - 5.0, 0.0);
     let player_entity = server
         .world_mut()
         .spawn((
@@ -541,30 +540,30 @@ fn npc_leashes_evades_to_full_hp_and_respawns_after_death() {
     }
     assert!(
         matches!(
-            server.world().get::<NpcBrain>(kobold_entity).unwrap().state,
+            server.world().get::<NpcBrain>(wolf_entity).unwrap().state,
             NpcAiState::Chasing(EntityId(888))
         ),
-        "Kobold Scout should aggro on nearby player"
+        "Timber Wolf should aggro on nearby player"
     );
 
-    // Wound Kobold Scout and kite it past its 26m leash radius (+Z direction).
+    // Wound Timber Wolf and kite it past its 26m leash radius (-Z direction along west hills).
     server
         .world_mut()
-        .get_mut::<CombatVitals>(kobold_entity)
+        .get_mut::<CombatVitals>(wolf_entity)
         .unwrap()
         .hp = 35;
 
     let mut evaded = false;
     for step in 0..240 {
-        let kobold_pos = server
+        let wolf_pos = server
             .world()
-            .get::<CharacterState>(kobold_entity)
+            .get::<CharacterState>(wolf_entity)
             .unwrap()
             .position;
-        // Keep player 5m ahead of Kobold along +Z so Kobold keeps chasing past 26m leash.
-        let target_z = kobold_pos.z + 5.0;
-        let target_y = terrain.sample_height(kobold_home.x, target_z);
-        let next_player = CharacterState::standing_at(kobold_home.x, target_y, target_z, 0.0);
+        // Keep player 5m ahead of Timber Wolf along -Z so it keeps chasing past 26m leash.
+        let target_z = wolf_pos.z - 5.0;
+        let target_y = terrain.sample_height(wolf_home.x, target_z);
+        let next_player = CharacterState::standing_at(wolf_home.x, target_y, target_z, 0.0);
         {
             let mut ent = server.world_mut().entity_mut(player_entity);
             *ent.get_mut::<CharacterState>().unwrap() = next_player;
@@ -572,9 +571,9 @@ fn npc_leashes_evades_to_full_hp_and_respawns_after_death() {
         }
         server.update();
 
-        let brain = server.world().get::<NpcBrain>(kobold_entity).unwrap();
+        let brain = server.world().get::<NpcBrain>(wolf_entity).unwrap();
         if matches!(brain.state, NpcAiState::Evading) {
-            let vitals = server.world().get::<CombatVitals>(kobold_entity).unwrap();
+            let vitals = server.world().get::<CombatVitals>(wolf_entity).unwrap();
             assert_eq!(
                 vitals.hp, vitals.max_hp,
                 "evading NPC must reset to full HP immediately"
@@ -586,13 +585,13 @@ fn npc_leashes_evades_to_full_hp_and_respawns_after_death() {
             evaded = true;
             break;
         }
-        assert!(step < 239, "Kobold Scout never triggered leash evade");
+        assert!(step < 239, "Timber Wolf never triggered leash evade");
     }
     assert!(evaded);
 
-    // Move player far away so Kobold returns home cleanly and settles back to Idle.
-    let far_y = terrain.sample_height(-40.0, 40.0);
-    let far_player = CharacterState::standing_at(-40.0, far_y, 40.0, 0.0);
+    // Move player far away so Timber Wolf returns home cleanly and settles back to Idle.
+    let far_y = terrain.sample_height(40.0, 40.0);
+    let far_player = CharacterState::standing_at(40.0, far_y, 40.0, 0.0);
     {
         let mut ent = server.world_mut().entity_mut(player_entity);
         *ent.get_mut::<CharacterState>().unwrap() = far_player;
@@ -601,7 +600,7 @@ fn npc_leashes_evades_to_full_hp_and_respawns_after_death() {
     for _ in 0..240 {
         server.update();
         if matches!(
-            server.world().get::<NpcBrain>(kobold_entity).unwrap().state,
+            server.world().get::<NpcBrain>(wolf_entity).unwrap().state,
             NpcAiState::Idle
         ) {
             break;
@@ -609,24 +608,24 @@ fn npc_leashes_evades_to_full_hp_and_respawns_after_death() {
     }
     let returned_pos = server
         .world()
-        .get::<CharacterState>(kobold_entity)
+        .get::<CharacterState>(wolf_entity)
         .unwrap()
         .position;
     assert_eq!(
-        server.world().get::<NpcBrain>(kobold_entity).unwrap().state,
+        server.world().get::<NpcBrain>(wolf_entity).unwrap().state,
         NpcAiState::Idle,
         "evading NPC must return to Idle at home"
     );
     assert!(
-        horizontal_distance(returned_pos, kobold_home) < 1.2,
+        horizontal_distance(returned_pos, wolf_home) < 1.2,
         "returned NPC should be back near home (dist={})",
-        horizontal_distance(returned_pos, kobold_home)
+        horizontal_distance(returned_pos, wolf_home)
     );
 
     // Simulate NPC death & schedule respawn, then step NPC_RESPAWN_TICKS to verify full respawn.
     let now_tick = server.world().resource::<SimTick>().0.raw();
     {
-        let mut ent = server.world_mut().entity_mut(kobold_entity);
+        let mut ent = server.world_mut().entity_mut(wolf_entity);
         let mut vitals = ent.get_mut::<CombatVitals>().unwrap();
         vitals.hp = 0;
         vitals.alive = false;
@@ -639,15 +638,15 @@ fn npc_leashes_evades_to_full_hp_and_respawns_after_death() {
         server.update();
     }
 
-    let respawned_vitals = *server.world().get::<CombatVitals>(kobold_entity).unwrap();
-    let respawned_state = *server.world().get::<CharacterState>(kobold_entity).unwrap();
+    let respawned_vitals = *server.world().get::<CombatVitals>(wolf_entity).unwrap();
+    let respawned_state = *server.world().get::<CharacterState>(wolf_entity).unwrap();
     assert!(respawned_vitals.alive, "dead NPC must respawn after timer");
     assert_eq!(
         respawned_vitals.hp, respawned_vitals.max_hp,
         "respawned NPC must return at full HP"
     );
     assert!(
-        horizontal_distance(respawned_state.position, kobold_home) < 0.5,
+        horizontal_distance(respawned_state.position, wolf_home) < 0.5,
         "respawned NPC should appear at its home spawn position"
     );
 }
