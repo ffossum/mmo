@@ -12,6 +12,7 @@ use crate::character_anim::{
 };
 use crate::hud::DebugHudState;
 use crate::transports::{RenderedTransportPoses, TransportVisualSet};
+use crate::world::PlayerUnderRoof;
 
 const VISUAL_CORRECTION_DECAY_RATE: f32 = 14.0;
 const VISUAL_SNAP_DISTANCE: f32 = 3.0;
@@ -213,6 +214,7 @@ fn spawn_missing_character_visuals(
                     Mesh3d(body_mesh),
                     MeshMaterial3d(body_mat),
                     root_transform,
+                    Visibility::default(),
                 ))
                 .with_children(|parent| {
                     parent.spawn((
@@ -320,14 +322,15 @@ fn update_character_visuals(
     time: Res<Time>,
     fixed_time: Res<Time<Fixed>>,
     rendered_transports: Option<Res<RenderedTransportPoses>>,
+    under_roof: Option<Res<PlayerUnderRoof>>,
     sim_states: Query<(&CharacterState, Option<&CombatVitals>)>,
-    mut visuals: Query<(&mut CharacterVisual, &mut Transform)>,
+    mut visuals: Query<(&mut CharacterVisual, &mut Transform, &mut Visibility)>,
 ) {
     let dt = time.delta_secs();
     let alpha = fixed_time.overstep_fraction();
     let decay = (-VISUAL_CORRECTION_DECAY_RATE * dt).exp();
 
-    for (mut visual, mut transform) in &mut visuals {
+    for (mut visual, mut transform, mut visibility) in &mut visuals {
         let Ok((state, vitals)) = sim_states.get(visual.sim_entity) else {
             continue;
         };
@@ -379,6 +382,19 @@ fn update_character_visuals(
 
         transform.translation = pos;
         transform.rotation = rot;
+
+        let target_vis = if !visual.is_local
+            && under_roof
+                .as_deref()
+                .is_some_and(|roof| roof.is_entity_hidden(visual.sim_entity))
+        {
+            Visibility::Hidden
+        } else {
+            Visibility::Inherited
+        };
+        if *visibility != target_vis {
+            *visibility = target_vis;
+        }
     }
 }
 

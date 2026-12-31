@@ -875,6 +875,23 @@ fn player_walks_into_two_story_house_climbs_stairs_to_floor_2_and_aims_cleanly()
                     aim_f2.ground_point, clamped_f2
                 ));
             }
+            // F) Standing pressed up against ALL 4 exterior walls and on the front porch must NEVER
+            //    hit an overhead roof (eaves are visual-only so exterior walls don't trigger cutaway).
+            let exterior_wall_spots = [
+                ("front porch", Vec3::new(13.2, CHARACTER_HALF_HEIGHT, 0.0)),
+                ("west wall", Vec3::new(13.55, CHARACTER_HALF_HEIGHT, 2.5)),
+                ("east wall", Vec3::new(23.45, CHARACTER_HALF_HEIGHT, 0.0)),
+                ("north wall", Vec3::new(18.5, CHARACTER_HALF_HEIGHT, -5.45)),
+                ("south wall", Vec3::new(18.5, CHARACTER_HALF_HEIGHT, 5.45)),
+            ];
+            for (label, pos) in exterior_wall_spots {
+                if let Some(hit) = sq.cast_ray(pos + Vec3::Y * 0.9, Dir3::Y, 12.0, true, &filter) {
+                    errs.0.push(format!(
+                        "exterior spot '{label}' ({pos:?}) falsely hit overhead collider at y={:.2}",
+                        pos.y + 0.9 + hit.distance
+                    ));
+                }
+            }
         },
     );
     app.update();

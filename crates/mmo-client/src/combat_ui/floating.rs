@@ -27,31 +27,34 @@ pub(super) struct FloatingCombatNumber {
     base_rgb: [f32; 3],
 }
 
-/// Projects compact world-space HP bars above every alive NPC and remote player.
+/// Projects compact world-space HP bars above every visible, alive NPC and remote player.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(super) fn sync_floating_hp_bars(
     mut commands: Commands,
     local_player: Res<LocalPlayerEntity>,
     cameras: Query<(&Camera, &GlobalTransform), With<OrbitCamera>>,
-    visuals: Query<(&CharacterVisual, &Transform)>,
+    visuals: Query<(&CharacterVisual, &Transform, &Visibility)>,
     units: Query<(Option<&UnitFaction>, &CombatVitals)>,
-    mut bars: Query<(Entity, &FloatingHpBar, &mut Node, &mut Visibility)>,
+    mut bars: Query<(Entity, &FloatingHpBar, &mut Node, &mut Visibility), Without<CharacterVisual>>,
     mut fill_nodes: Query<(&mut Node, &mut BackgroundColor), Without<FloatingHpBar>>,
 ) {
     let Ok((camera, cam_tf)) = cameras.single() else {
         return;
     };
 
-    let mut pos_by_sim: HashMap<Entity, Vec3> = HashMap::new();
-    for (visual, tf) in &visuals {
+    let mut pos_by_sim: HashMap<Entity, (Vec3, bool)> = HashMap::new();
+    for (visual, tf, vis) in &visuals {
         if Some(visual.sim_entity) != local_player.0 {
-            pos_by_sim.insert(visual.sim_entity, tf.translation);
+            pos_by_sim.insert(
+                visual.sim_entity,
+                (tf.translation, *vis == Visibility::Hidden),
+            );
         }
     }
 
     let mut existing_bars: HashMap<Entity, Entity> = HashMap::new();
     for (bar_entity, bar, mut node, mut vis) in &mut bars {
-        let Some(&world_pos) = pos_by_sim.get(&bar.sim_entity) else {
+        let Some(&(world_pos, is_cutaway_hidden)) = pos_by_sim.get(&bar.sim_entity) else {
             commands.entity(bar_entity).despawn();
             continue;
         };
@@ -61,7 +64,7 @@ pub(super) fn sync_floating_hp_bars(
         };
         existing_bars.insert(bar.sim_entity, bar_entity);
 
-        if !vitals.alive {
+        if !vitals.alive || is_cutaway_hidden {
             *vis = Visibility::Hidden;
             continue;
         }

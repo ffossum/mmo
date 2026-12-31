@@ -133,7 +133,8 @@ fn update_cursor_aim(
     // ceilings, and hollow wall backfaces above player head height so cursor aiming lands cleanly
     // on the floor/deck at player level.
     let indoor_cutaway_y = under_roof
-        .ceiling_y
+        .active_cutaway_y
+        .or(under_roof.ceiling_y)
         .map(|ceiling_y| (player_pos.y + 1.1).min(ceiling_y - 0.15));
 
     let world_filter = world_solid_filter();

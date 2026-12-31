@@ -13,6 +13,7 @@ use mmo_sim::forward_from_yaw;
 use crate::camera::OrbitCamera;
 use crate::net::{IncomingCombatEvent, LocalPlayerEntity};
 use crate::targeting::CrosshairAimState;
+use crate::world::PlayerUnderRoof;
 
 #[derive(Component)]
 struct GroundAimPreviewRing;
@@ -281,10 +282,12 @@ fn update_ground_aim_preview(
     *vis = Visibility::Visible;
 }
 
-/// Synchronizes ground-hugging red wind-up telegraphs with replicated `EnemyTelegraph` components.
+/// Synchronizes ground-hugging red wind-up telegraphs with replicated `EnemyTelegraph` components,
+/// suppressing telegraphs for enemies hidden on cut-away upper stories.
 fn sync_enemy_telegraph_visuals(
     mut commands: Commands,
     assets: Res<CombatVfxAssets>,
+    under_roof: Option<Res<PlayerUnderRoof>>,
     telegraphs: Query<(Entity, &EnemyTelegraph)>,
     existing: Query<(Entity, &EnemyTelegraphVisual)>,
     mut transforms: Query<&mut Transform>,
@@ -307,6 +310,12 @@ fn sync_enemy_telegraph_visuals(
         let Some(active) = tel_comp.0 else {
             continue;
         };
+        if under_roof
+            .as_deref()
+            .is_some_and(|roof| roof.is_entity_hidden(owner_entity))
+        {
+            continue;
+        }
         active_owners.insert(owner_entity, active);
     }
 

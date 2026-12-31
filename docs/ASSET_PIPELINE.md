@@ -72,6 +72,7 @@ Author both visual and collision geometry inside the same `.blend` file using tw
    - Disable **UVs**, **Normals**, **Materials**, **Animations**, and **Skinning** — `mmo-sim` only needs triangle positions & indices, keeping `.col.glb` files tiny.
    - Keep collision geometry simple and clean (no decorative grass, tiny trim bevels, or zero-area slivers that could snag kinematic capsules).
    - Ensure consistent outward-facing normals (solid floors/ceilings/walls), especially for cave ceilings and overhangs.
+   - For multi-story buildings, keep `.col.glb` roof footprints flush with exterior walls (leave overhanging eaves visual-only in `<name>.glb`) so standing against an exterior wall never triggers indoor cutaway, and name visual upper-story/roof nodes `Cutaway_Y<meters>_<Label>` (e.g. `Cutaway_Y3.15_Story2`, `Cutaway_Y6.60_Roof`).
 
 ---
 

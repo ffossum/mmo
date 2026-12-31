@@ -1,24 +1,35 @@
+use std::collections::HashSet;
+
 use bevy::asset::RenderAssetUsages;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use mmo_protocol::{CHARACTER_HALF_HEIGHT, CharacterState};
 use mmo_sim::{
     SpatialQuery, TerrainManifest, WorldTerrainConfig, ZoneManifest, world_solid_filter,
+    world_static_filter,
 };
 
-use crate::net::LocalPlayerEntity;
+use crate::characters::CharacterVisualSet;
+use crate::net::{CombatInputSet, LocalPlayerEntity};
 
 /// Upward ray distance used to detect overhead roofs, upper stories, and tall gable ceilings
 /// (e.g. looking straight up through an interior stairwell from Floor 1).
 const ROOF_PROBE_MAX_DISTANCE: f32 = 12.0;
+/// Downward ray distance used to determine which static building a remote upper-floor unit stands on.
+const UNIT_FLOOR_PROBE_MAX_DISTANCE: f32 = 3.0;
 /// Feet-elevation offset below a story's base `cut_y` where that story transitions in/out.
 const STORY_CUTAWAY_LEAD_Y: f32 = 0.60;
 /// Hysteresis half-band around `cut_y - STORY_CUTAWAY_LEAD_Y` to prevent flicker on stairs.
 const STORY_CUTAWAY_HYSTERESIS_Y: f32 = 0.15;
 
+/// System set in `Update` where overhead roof detection, multi-story building cutaway, and
+/// upper-floor unit hiding run before character visuals, combat VFX, UI, and cursor aiming.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RoofCutawaySet;
+
 /// Tracks whether the local player is currently standing underneath an overhead static roof,
-/// upper building story, or transport canopy, driving per-building multi-story cutaway and
-/// indoor cursor raycast elevation.
+/// upper building story, or transport canopy, driving per-building multi-story cutaway,
+/// upper-floor unit hiding, and indoor cursor raycast elevation.
 #[derive(Resource, Debug, Default, Clone)]
 pub struct PlayerUnderRoof {
     /// World Y of the lowest overhead ceiling/roof hit directly above the player's head.
@@ -28,6 +39,21 @@ pub struct PlayerUnderRoof {
     pub prop_name: Option<String>,
     /// Local player's current feet world Y (`position.y - CHARACTER_HALF_HEIGHT`).
     pub player_feet_y: f32,
+    /// Lowest world Y among currently hidden cutaway layers of `prop_name` (e.g. `3.15` on Floor 1
+    /// of the Two-Story House, `6.60` on Floor 2, or `ceiling_y` inside North Cave).
+    pub active_cutaway_y: Option<f32>,
+    /// Simulation entities currently standing on a hidden upper floor/roof of `prop_name` that
+    /// should be hidden visually (3D rig, floating HP bar, and enemy telegraph).
+    pub hidden_sim_entities: HashSet<Entity>,
+}
+
+impl PlayerUnderRoof {
+    /// Returns `true` when `sim_entity` is currently occluded on a cut-away upper floor/roof
+    /// of the building the local player is inside.
+    #[must_use]
+    pub fn is_entity_hidden(&self, sim_entity: Entity) -> bool {
+        self.hidden_sim_entities.contains(&sim_entity)
+    }
 }
 
 /// Marker placed on each spawned static-prop visual root (`ZoneManifest::static_props`) so
@@ -88,7 +114,15 @@ impl Plugin for WorldRenderPlugin {
             .add_systems(Startup, spawn_world_visuals)
             .add_systems(
                 Update,
-                (detect_player_under_roof, update_roof_cutaway).chain(),
+                (
+                    detect_player_under_roof,
+                    update_roof_cutaway,
+                    update_hidden_cutaway_units,
+                )
+                    .chain()
+                    .in_set(RoofCutawaySet)
+                    .before(CharacterVisualSet)
+                    .before(CombatInputSet),
             );
     }
 }
@@ -340,7 +374,7 @@ fn find_owning_static_prop<'a>(
 /// - `CaveRoof` & `Cutaway_Y<meters>_<Label>`: scoped to the specific `StaticPropVisual` the
 ///   player is currently inside, hiding only layers above the player's current floor elevation.
 fn update_roof_cutaway(
-    under_roof: Res<PlayerUnderRoof>,
+    mut under_roof: ResMut<PlayerUnderRoof>,
     local_player: Res<LocalPlayerEntity>,
     states: Query<&CharacterState>,
     parents: Query<&ChildOf>,
@@ -353,9 +387,11 @@ fn update_roof_cutaway(
         .is_some_and(|s| s.standing_on.is_some());
 
     let inside_static_prop = (!on_transport && under_roof.ceiling_y.is_some())
-        .then_some(under_roof.prop_name.as_deref())
+        .then_some(under_roof.prop_name.clone())
         .flatten();
     let hide_deck = under_roof.ceiling_y.is_some() && on_transport;
+
+    let mut min_hidden_cut_y: Option<f32> = None;
 
     for (entity, name, mut vis) in &mut cutaway_nodes {
         let target = if name.as_str() == "DeckRoof" {
@@ -366,15 +402,33 @@ fn update_roof_cutaway(
             }
         } else if let Some(cut_y) = parse_cutaway_height(name.as_str()) {
             let hide = match (
-                inside_static_prop,
+                inside_static_prop.as_deref(),
                 find_owning_static_prop(entity, &parents, &static_props),
             ) {
                 (Some(active_prop), Some(owner)) if owner.name == active_prop => {
                     let local_feet_y = under_roof.player_feet_y - owner.base_y;
-                    should_hide_cutaway_layer(cut_y, local_feet_y, *vis == Visibility::Hidden)
+                    let should_hide =
+                        should_hide_cutaway_layer(cut_y, local_feet_y, *vis == Visibility::Hidden);
+                    if should_hide {
+                        let world_cut_y = if cut_y > 0.0 {
+                            Some(owner.base_y + cut_y)
+                        } else {
+                            under_roof.ceiling_y
+                        };
+                        if let Some(wy) = world_cut_y {
+                            min_hidden_cut_y =
+                                Some(min_hidden_cut_y.map_or(wy, |prev| prev.min(wy)));
+                        }
+                    }
+                    should_hide
                 }
                 // Fallback for standalone cutaway meshes in tests without a StaticPropVisual parent.
-                (Some(_), None) if cut_y <= 0.0 => true,
+                (Some(_), None) if cut_y <= 0.0 => {
+                    if let Some(cy) = under_roof.ceiling_y {
+                        min_hidden_cut_y = Some(min_hidden_cut_y.map_or(cy, |prev| prev.min(cy)));
+                    }
+                    true
+                }
                 _ => false,
             };
             if hide {
@@ -388,6 +442,55 @@ fn update_roof_cutaway(
 
         if *vis != target {
             *vis = target;
+        }
+    }
+
+    under_roof.active_cutaway_y = min_hidden_cut_y;
+}
+
+/// Identifies remote units standing on a cut-away upper floor or rooftop of the specific building
+/// the local player is currently inside, so upper-floor NPCs/players hide cleanly without ever
+/// hiding outdoor hill monsters or units on other structures.
+fn update_hidden_cutaway_units(
+    spatial_query: SpatialQuery,
+    local_player: Res<LocalPlayerEntity>,
+    collider_names: Query<&Name>,
+    units: Query<(Entity, &CharacterState)>,
+    mut under_roof: ResMut<PlayerUnderRoof>,
+) {
+    let under_roof = &mut *under_roof;
+    under_roof.hidden_sim_entities.clear();
+
+    let (Some(cut_world_y), Some(active_prop)) =
+        (under_roof.active_cutaway_y, under_roof.prop_name.as_deref())
+    else {
+        return;
+    };
+
+    let static_filter = world_static_filter();
+    let hide_feet_threshold = cut_world_y - 0.15;
+
+    for (entity, state) in &units {
+        if Some(entity) == local_player.0 || state.standing_on.is_some() {
+            continue;
+        }
+        let unit_feet_y = state.position.y - CHARACTER_HALF_HEIGHT;
+        if unit_feet_y < hide_feet_threshold {
+            continue;
+        }
+
+        // Confirm the elevated unit actually stands on/above this same building (not an outdoor hill).
+        if let Some(hit) = spatial_query.cast_ray(
+            state.position,
+            Dir3::NEG_Y,
+            UNIT_FLOOR_PROBE_MAX_DISTANCE,
+            true,
+            &static_filter,
+        ) && collider_names
+            .get(hit.entity)
+            .is_ok_and(|n| n.as_str() == active_prop)
+        {
+            under_roof.hidden_sim_entities.insert(entity);
         }
     }
 }
@@ -654,6 +757,7 @@ mod tests {
             ceiling_y: Some(3.15),
             prop_name: Some("TwoStoryHouse".to_string()),
             player_feet_y: 0.0,
+            ..default()
         };
         app.update();
         assert_eq!(
@@ -674,6 +778,7 @@ mod tests {
             ceiling_y: Some(8.6),
             prop_name: Some("TwoStoryHouse".to_string()),
             player_feet_y: 3.40,
+            ..default()
         };
         app.update();
         assert_eq!(
@@ -690,6 +795,7 @@ mod tests {
             ceiling_y: Some(4.0),
             prop_name: Some("NorthCave".to_string()),
             player_feet_y: 0.0,
+            ..default()
         };
         app.update();
         assert_eq!(
@@ -699,6 +805,135 @@ mod tests {
         assert_eq!(
             vis_of(app.world_mut(), "Cutaway_Y6.60_Roof"),
             Visibility::Inherited
+        );
+    }
+
+    #[test]
+    fn upper_floor_units_hide_from_floor_1_and_reappear_on_floor_2_while_outdoor_hills_stay_visible()
+     {
+        use bevy::time::TimeUpdateStrategy;
+        use mmo_sim::{DEFAULT_WORLD_SEED, MmoSimPlugin};
+
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            MmoSimPlugin {
+                world_seed: DEFAULT_WORLD_SEED,
+            },
+        ))
+        .init_resource::<PlayerUnderRoof>()
+        .init_resource::<LocalPlayerEntity>()
+        .add_systems(
+            Update,
+            (
+                detect_player_under_roof,
+                update_roof_cutaway,
+                update_hidden_cutaway_units,
+            )
+                .chain(),
+        );
+        let fixed_step = app.world().resource::<Time<Fixed>>().timestep();
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(fixed_step));
+        app.finish();
+        app.cleanup();
+        app.update();
+        app.update();
+
+        // Spawn lightweight TwoStoryHouse visual cutaway hierarchy matching house.glb.
+        let house_root = app
+            .world_mut()
+            .spawn((
+                Name::new("TwoStoryHouse"),
+                StaticPropVisual {
+                    name: "TwoStoryHouse".to_string(),
+                    base_y: 0.0,
+                },
+                Visibility::Inherited,
+            ))
+            .id();
+        let story2 = app
+            .world_mut()
+            .spawn((Name::new("Cutaway_Y3.15_Story2"), Visibility::Inherited))
+            .id();
+        let roof = app
+            .world_mut()
+            .spawn((Name::new("Cutaway_Y6.60_Roof"), Visibility::Inherited))
+            .id();
+        app.world_mut()
+            .entity_mut(house_root)
+            .add_children(&[story2, roof]);
+
+        // Local player, upstairs Defias Bruiser on Floor 2 (y=3.40), and outdoor Timber Wolf on west hills (y=5.11).
+        let local_player = app
+            .world_mut()
+            .spawn(CharacterState::standing_at(13.55, 0.0, 2.5, 0.0))
+            .id();
+        app.world_mut().resource_mut::<LocalPlayerEntity>().0 = Some(local_player);
+
+        let upstairs_bruiser = app
+            .world_mut()
+            .spawn(CharacterState::standing_at(18.5, 3.40, 1.0, 0.0))
+            .id();
+        let hill_wolf = app
+            .world_mut()
+            .spawn(CharacterState::standing_at(-22.0, 5.11, -6.0, 0.0))
+            .id();
+
+        // 1. Standing pressed up against the exterior West wall -> outdoors, nothing cut away or hidden!
+        app.update();
+        {
+            let under = app.world().resource::<PlayerUnderRoof>();
+            assert_eq!(under.ceiling_y, None);
+            assert_eq!(under.active_cutaway_y, None);
+            assert!(!under.is_entity_hidden(upstairs_bruiser));
+            assert!(!under.is_entity_hidden(hill_wolf));
+        }
+        assert_eq!(
+            *app.world().get::<Visibility>(story2).unwrap(),
+            Visibility::Inherited
+        );
+
+        // 2. Step inside Floor 1 -> Story 2 & Roof cut away, upstairs Bruiser HIDDEN, hill Wolf VISIBLE!
+        *app.world_mut()
+            .get_mut::<CharacterState>(local_player)
+            .unwrap() = CharacterState::standing_at(18.5, 0.0, 0.0, 0.0);
+        app.update();
+        {
+            let under = app.world().resource::<PlayerUnderRoof>();
+            assert_eq!(under.prop_name.as_deref(), Some("TwoStoryHouse"));
+            assert_eq!(under.active_cutaway_y, Some(3.15));
+            assert!(
+                under.is_entity_hidden(upstairs_bruiser),
+                "Defias Bruiser on Floor 2 must be hidden while local player is on Floor 1"
+            );
+            assert!(
+                !under.is_entity_hidden(hill_wolf),
+                "outdoor Timber Wolf on higher western hill must NOT be hidden while indoors"
+            );
+        }
+
+        // 3. Climb onto Floor 2 -> Story 2 & upstairs Bruiser REAPPEAR while Roof stays hidden!
+        *app.world_mut()
+            .get_mut::<CharacterState>(local_player)
+            .unwrap() = CharacterState::standing_at(18.5, 3.40, 0.0, 0.0);
+        app.update();
+        {
+            let under = app.world().resource::<PlayerUnderRoof>();
+            assert_eq!(under.prop_name.as_deref(), Some("TwoStoryHouse"));
+            assert_eq!(under.active_cutaway_y, Some(6.60));
+            assert!(
+                !under.is_entity_hidden(upstairs_bruiser),
+                "Defias Bruiser on Floor 2 must reappear once local player reaches Floor 2"
+            );
+            assert!(!under.is_entity_hidden(hill_wolf));
+        }
+        assert_eq!(
+            *app.world().get::<Visibility>(story2).unwrap(),
+            Visibility::Inherited
+        );
+        assert_eq!(
+            *app.world().get::<Visibility>(roof).unwrap(),
+            Visibility::Hidden
         );
     }
 }
