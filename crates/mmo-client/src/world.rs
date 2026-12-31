@@ -1,17 +1,76 @@
 use bevy::asset::RenderAssetUsages;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
-use mmo_protocol::CharacterState;
+use mmo_protocol::{CHARACTER_HALF_HEIGHT, CharacterState};
 use mmo_sim::{
     SpatialQuery, TerrainManifest, WorldTerrainConfig, ZoneManifest, world_solid_filter,
 };
 
 use crate::net::LocalPlayerEntity;
 
-/// Tracks whether the local player is currently standing underneath an overhead static roof/ceiling
-/// (`Some(ceiling_y)`), driving automatic `CaveRoof` cutaway and indoor cursor raycast elevation.
-#[derive(Resource, Debug, Default, Clone, Copy)]
-pub struct PlayerUnderRoof(pub Option<f32>);
+/// Upward ray distance used to detect overhead roofs, upper stories, and tall gable ceilings
+/// (e.g. looking straight up through an interior stairwell from Floor 1).
+const ROOF_PROBE_MAX_DISTANCE: f32 = 12.0;
+/// Feet-elevation offset below a story's base `cut_y` where that story transitions in/out.
+const STORY_CUTAWAY_LEAD_Y: f32 = 0.60;
+/// Hysteresis half-band around `cut_y - STORY_CUTAWAY_LEAD_Y` to prevent flicker on stairs.
+const STORY_CUTAWAY_HYSTERESIS_Y: f32 = 0.15;
+
+/// Tracks whether the local player is currently standing underneath an overhead static roof,
+/// upper building story, or transport canopy, driving per-building multi-story cutaway and
+/// indoor cursor raycast elevation.
+#[derive(Resource, Debug, Default, Clone)]
+pub struct PlayerUnderRoof {
+    /// World Y of the lowest overhead ceiling/roof hit directly above the player's head.
+    pub ceiling_y: Option<f32>,
+    /// Name of the static prop whose ceiling is overhead (e.g. `"NorthCave"`, `"TwoStoryHouse"`),
+    /// scoping multi-story cutaway strictly to the building the player is currently inside.
+    pub prop_name: Option<String>,
+    /// Local player's current feet world Y (`position.y - CHARACTER_HALF_HEIGHT`).
+    pub player_feet_y: f32,
+}
+
+/// Marker placed on each spawned static-prop visual root (`ZoneManifest::static_props`) so
+/// descendant cutaway nodes (`CaveRoof`, `Cutaway_Y<meters>_<Label>`) resolve their owning
+/// building name and world-space base Y elevation.
+#[derive(Component, Debug, Clone)]
+pub struct StaticPropVisual {
+    pub name: String,
+    pub base_y: f32,
+}
+
+/// Parses a glTF node name into its building-local cutaway base elevation in meters:
+/// - `"CaveRoof"` -> `Some(0.0)` (always hides while inside that prop)
+/// - `"Cutaway_Y<float>"` or `"Cutaway_Y<float>_<Label>"` -> `Some(<float>)`
+///   (hides while inside that prop on any floor below that elevation)
+#[must_use]
+pub fn parse_cutaway_height(name: &str) -> Option<f32> {
+    if name == "CaveRoof" {
+        return Some(0.0);
+    }
+    let rest = name.strip_prefix("Cutaway_Y")?;
+    let num_part = rest.split('_').next().unwrap_or(rest);
+    let height = num_part.parse::<f32>().ok()?;
+    height.is_finite().then_some(height)
+}
+
+/// Pure multi-story cutaway predicate with stair hysteresis.
+///
+/// - When `cut_y <= 0.0` (e.g. `CaveRoof`), hides whenever inside the prop.
+/// - When `cut_y > 0.0` (e.g. `Cutaway_Y3.15_Story2`, `Cutaway_Y6.60_Roof`), hides while the
+///   player's feet are below `cut_y - 0.60 m`, using a `±0.15 m` hysteresis band so standing
+///   mid-staircase never flickers.
+#[must_use]
+pub fn should_hide_cutaway_layer(cut_y: f32, local_feet_y: f32, currently_hidden: bool) -> bool {
+    if cut_y <= 0.0 {
+        return true;
+    }
+    if currently_hidden {
+        local_feet_y <= cut_y - STORY_CUTAWAY_LEAD_Y + STORY_CUTAWAY_HYSTERESIS_Y
+    } else {
+        local_feet_y < cut_y - STORY_CUTAWAY_LEAD_Y - STORY_CUTAWAY_HYSTERESIS_Y
+    }
+}
 
 /// Renders the procedural 3D landscape, prepared `.glb` static props (such as the North Cave with
 /// automatic `CaveRoof` cutaway), geometric obstacles, and lighting matching `mmo-sim`.
@@ -193,10 +252,15 @@ fn spawn_world_visuals(
     for prop in &manifest.static_props {
         let scene_handle =
             asset_server.load(GltfAssetLabel::Scene(0).from_asset(prop.visual_asset.clone()));
+        let prop_pos = prop.position_vec3();
         commands.spawn((
             Name::new(prop.name.clone()),
+            StaticPropVisual {
+                name: prop.name.clone(),
+                base_y: prop_pos.y,
+            },
             WorldAssetRoot(scene_handle),
-            Transform::from_translation(prop.position_vec3())
+            Transform::from_translation(prop_pos)
                 .with_rotation(Quat::from_rotation_y(prop.yaw_rad())),
         ));
     }
@@ -218,11 +282,13 @@ fn spawn_world_visuals(
     }
 }
 
-/// Casts an upward ray from the local player's head to detect overhead cave ceilings or ship decks.
+/// Casts an upward ray from the local player's head to detect overhead cave ceilings, multi-story
+/// floors/roofs, or ship decks, recording both the ceiling elevation and owning static prop name.
 fn detect_player_under_roof(
     spatial_query: SpatialQuery,
     local_player: Res<LocalPlayerEntity>,
     states: Query<&CharacterState>,
+    collider_names: Query<&Name>,
     mut under_roof: ResMut<PlayerUnderRoof>,
 ) {
     let Some(pos) = local_player
@@ -230,51 +296,96 @@ fn detect_player_under_roof(
         .and_then(|e| states.get(e).ok())
         .map(|s| s.position)
     else {
-        under_roof.0 = None;
+        under_roof.ceiling_y = None;
+        under_roof.prop_name = None;
+        under_roof.player_feet_y = 0.0;
         return;
     };
 
+    under_roof.player_feet_y = pos.y - CHARACTER_HALF_HEIGHT;
     let head = pos + Vec3::Y * 0.9;
     let filter = world_solid_filter();
-    under_roof.0 = spatial_query
-        .cast_ray(head, Dir3::Y, 8.0, true, &filter)
-        .map(|hit| head.y + hit.distance);
+    if let Some(hit) = spatial_query.cast_ray(head, Dir3::Y, ROOF_PROBE_MAX_DISTANCE, true, &filter)
+    {
+        under_roof.ceiling_y = Some(head.y + hit.distance);
+        under_roof.prop_name = collider_names
+            .get(hit.entity)
+            .ok()
+            .map(|n| n.as_str().to_string());
+    } else {
+        under_roof.ceiling_y = None;
+        under_roof.prop_name = None;
+    }
 }
 
-/// Automatically hides `CaveRoof` (when under a cave ceiling) or `DeckRoof` (when on a transport
-/// lower deck underneath an upper canopy) so the high-angle camera sees cleanly inside.
+fn find_owning_static_prop<'a>(
+    mut entity: Entity,
+    parents: &Query<&ChildOf>,
+    props: &'a Query<&StaticPropVisual>,
+) -> Option<&'a StaticPropVisual> {
+    loop {
+        if let Ok(prop) = props.get(entity) {
+            return Some(prop);
+        }
+        let Ok(child_of) = parents.get(entity) else {
+            return None;
+        };
+        entity = child_of.parent();
+    }
+}
+
+/// Automatically hides roofs and upper building stories above the local player so the high-angle
+/// camera sees cleanly into caves, multi-story interiors, and lower ship decks:
+/// - `DeckRoof`: hides while riding underneath a moving transport canopy.
+/// - `CaveRoof` & `Cutaway_Y<meters>_<Label>`: scoped to the specific `StaticPropVisual` the
+///   player is currently inside, hiding only layers above the player's current floor elevation.
 fn update_roof_cutaway(
     under_roof: Res<PlayerUnderRoof>,
     local_player: Res<LocalPlayerEntity>,
     states: Query<&CharacterState>,
-    mut roofs: Query<(&Name, &mut Visibility)>,
+    parents: Query<&ChildOf>,
+    static_props: Query<&StaticPropVisual>,
+    mut cutaway_nodes: Query<(Entity, &Name, &mut Visibility)>,
 ) {
     let on_transport = local_player
         .0
         .and_then(|e| states.get(e).ok())
         .is_some_and(|s| s.standing_on.is_some());
 
-    let hide_cave = under_roof.0.is_some() && !on_transport;
-    let hide_deck = under_roof.0.is_some() && on_transport;
+    let inside_static_prop = (!on_transport && under_roof.ceiling_y.is_some())
+        .then_some(under_roof.prop_name.as_deref())
+        .flatten();
+    let hide_deck = under_roof.ceiling_y.is_some() && on_transport;
 
-    for (name, mut vis) in &mut roofs {
-        let target = match name.as_str() {
-            "CaveRoof" => {
-                if hide_cave {
-                    Visibility::Hidden
-                } else {
-                    Visibility::Inherited
-                }
+    for (entity, name, mut vis) in &mut cutaway_nodes {
+        let target = if name.as_str() == "DeckRoof" {
+            if hide_deck {
+                Visibility::Hidden
+            } else {
+                Visibility::Inherited
             }
-            "DeckRoof" => {
-                if hide_deck {
-                    Visibility::Hidden
-                } else {
-                    Visibility::Inherited
+        } else if let Some(cut_y) = parse_cutaway_height(name.as_str()) {
+            let hide = match (
+                inside_static_prop,
+                find_owning_static_prop(entity, &parents, &static_props),
+            ) {
+                (Some(active_prop), Some(owner)) if owner.name == active_prop => {
+                    let local_feet_y = under_roof.player_feet_y - owner.base_y;
+                    should_hide_cutaway_layer(cut_y, local_feet_y, *vis == Visibility::Hidden)
                 }
+                // Fallback for standalone cutaway meshes in tests without a StaticPropVisual parent.
+                (Some(_), None) if cut_y <= 0.0 => true,
+                _ => false,
+            };
+            if hide {
+                Visibility::Hidden
+            } else {
+                Visibility::Inherited
             }
-            _ => continue,
+        } else {
+            continue;
         };
+
         if *vis != target {
             *vis = target;
         }
@@ -417,6 +528,177 @@ mod tests {
         assert!(
             !names_with_meshes.is_empty(),
             "expected spawned cave primitives with Mesh3d; all names={all_names:?}"
+        );
+    }
+
+    #[test]
+    fn parse_cutaway_height_and_multi_story_hysteresis_work_cleanly() {
+        assert_eq!(parse_cutaway_height("CaveRoof"), Some(0.0));
+        assert_eq!(parse_cutaway_height("Cutaway_Y3.15_Story2"), Some(3.15));
+        assert_eq!(parse_cutaway_height("Cutaway_Y6.60_Roof"), Some(6.6));
+        assert_eq!(parse_cutaway_height("Cutaway_Y10.5"), Some(10.5));
+        assert_eq!(parse_cutaway_height("HouseFloor1"), None);
+        assert_eq!(parse_cutaway_height("DeckRoof"), None);
+
+        // CaveRoof (cut_y = 0.0) always hides while inside the cave.
+        assert!(should_hide_cutaway_layer(0.0, 0.0, false));
+        assert!(should_hide_cutaway_layer(0.0, 2.0, true));
+
+        // Story 2 (cut_y = 3.15): hide when feet < 2.40, reveal when feet > 2.70.
+        assert!(should_hide_cutaway_layer(3.15, 0.0, false));
+        assert!(should_hide_cutaway_layer(3.15, 2.35, false));
+        assert!(should_hide_cutaway_layer(3.15, 2.60, true)); // hysteresis keeps hidden climbing up
+        assert!(!should_hide_cutaway_layer(3.15, 2.75, true)); // pops in near top of stairs
+        assert!(!should_hide_cutaway_layer(3.15, 3.40, false)); // fully visible on Floor 2
+        assert!(!should_hide_cutaway_layer(3.15, 2.50, false)); // hysteresis keeps visible descending
+        assert!(should_hide_cutaway_layer(3.15, 2.35, false)); // hides again back toward Floor 1
+
+        // Roof (cut_y = 6.60): stays hidden on both Floor 1 (0.0) and Floor 2 (3.40).
+        assert!(should_hide_cutaway_layer(6.60, 0.0, false));
+        assert!(should_hide_cutaway_layer(6.60, 3.40, false));
+    }
+
+    #[test]
+    fn two_story_house_glb_loads_and_applies_per_story_cutaway() {
+        let assets_dir = mmo_sim::resolve_assets_dir();
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            AssetPlugin {
+                file_path: assets_dir.to_string_lossy().into_owned(),
+                ..default()
+            },
+            WorldSerializationPlugin,
+            ImagePlugin::default(),
+            GltfPlugin::default(),
+        ))
+        .init_asset::<Mesh>()
+        .init_asset::<StandardMaterial>()
+        .init_resource::<PlayerUnderRoof>()
+        .init_resource::<LocalPlayerEntity>()
+        .add_systems(Update, update_roof_cutaway);
+
+        app.finish();
+        app.cleanup();
+
+        let prop = WorldTerrainConfig::default()
+            .static_props()
+            .into_iter()
+            .find(|p| p.name == "TwoStoryHouse")
+            .expect("TwoStoryHouse static prop configured in zone_01/zone.ron");
+
+        let handle = app
+            .world()
+            .resource::<AssetServer>()
+            .load(GltfAssetLabel::Scene(0).from_asset(prop.visual_asset));
+
+        app.world_mut().spawn((
+            Name::new(prop.name.clone()),
+            StaticPropVisual {
+                name: prop.name,
+                base_y: prop.position.y,
+            },
+            WorldAssetRoot(handle.clone()),
+            Transform::from_translation(prop.position)
+                .with_rotation(Quat::from_rotation_y(prop.yaw)),
+        ));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            app.update();
+            let state = app
+                .world()
+                .resource::<AssetServer>()
+                .get_load_state(handle.id());
+            match state {
+                Some(LoadState::Loaded) => break,
+                Some(LoadState::Failed(err)) => {
+                    panic!("failed to load house visual asset: {err}");
+                }
+                _ => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for house.glb to load (state={state:?})"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+        app.update();
+        app.update();
+
+        let vis_of = |world: &mut World, target_name: &str| -> Visibility {
+            let mut q = world.query::<(&Name, &Visibility)>();
+            q.iter(world)
+                .find(|(n, _)| n.as_str() == target_name)
+                .map(|(_, v)| *v)
+                .unwrap_or_else(|| panic!("expected node '{target_name}' in house.glb"))
+        };
+
+        // 1. Outdoors -> Floor 1, Story 2, and Roof are all visible.
+        assert_eq!(
+            vis_of(app.world_mut(), "HouseFloor1"),
+            Visibility::Inherited
+        );
+        assert_eq!(
+            vis_of(app.world_mut(), "Cutaway_Y3.15_Story2"),
+            Visibility::Inherited
+        );
+        assert_eq!(
+            vis_of(app.world_mut(), "Cutaway_Y6.60_Roof"),
+            Visibility::Inherited
+        );
+
+        // 2. Inside TwoStoryHouse on Floor 1 (feet_y = 0.0) -> Story 2 & Roof both hidden!
+        *app.world_mut().resource_mut::<PlayerUnderRoof>() = PlayerUnderRoof {
+            ceiling_y: Some(3.15),
+            prop_name: Some("TwoStoryHouse".to_string()),
+            player_feet_y: 0.0,
+        };
+        app.update();
+        assert_eq!(
+            vis_of(app.world_mut(), "HouseFloor1"),
+            Visibility::Inherited
+        );
+        assert_eq!(
+            vis_of(app.world_mut(), "Cutaway_Y3.15_Story2"),
+            Visibility::Hidden
+        );
+        assert_eq!(
+            vis_of(app.world_mut(), "Cutaway_Y6.60_Roof"),
+            Visibility::Hidden
+        );
+
+        // 3. Inside TwoStoryHouse on Floor 2 (feet_y = 3.40) -> Story 2 visible, Roof still hidden!
+        *app.world_mut().resource_mut::<PlayerUnderRoof>() = PlayerUnderRoof {
+            ceiling_y: Some(8.6),
+            prop_name: Some("TwoStoryHouse".to_string()),
+            player_feet_y: 3.40,
+        };
+        app.update();
+        assert_eq!(
+            vis_of(app.world_mut(), "Cutaway_Y3.15_Story2"),
+            Visibility::Inherited
+        );
+        assert_eq!(
+            vis_of(app.world_mut(), "Cutaway_Y6.60_Roof"),
+            Visibility::Hidden
+        );
+
+        // 4. Inside a DIFFERENT prop (NorthCave) -> TwoStoryHouse keeps both Story 2 and Roof visible!
+        *app.world_mut().resource_mut::<PlayerUnderRoof>() = PlayerUnderRoof {
+            ceiling_y: Some(4.0),
+            prop_name: Some("NorthCave".to_string()),
+            player_feet_y: 0.0,
+        };
+        app.update();
+        assert_eq!(
+            vis_of(app.world_mut(), "Cutaway_Y3.15_Story2"),
+            Visibility::Inherited
+        );
+        assert_eq!(
+            vis_of(app.world_mut(), "Cutaway_Y6.60_Roof"),
+            Visibility::Inherited
         );
     }
 }

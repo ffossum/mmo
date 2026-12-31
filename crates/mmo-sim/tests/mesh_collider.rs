@@ -633,3 +633,256 @@ fn indoor_cursor_aim_and_ground_reticle_never_snap_to_cave_roof() {
         errors.join("\n")
     );
 }
+
+#[test]
+fn player_walks_into_two_story_house_climbs_stairs_to_floor_2_and_aims_cleanly() {
+    let mut app = App::new();
+    app.add_plugins((
+        MinimalPlugins.set(ScheduleRunnerPlugin::run_once()),
+        MmoSimPlugin {
+            world_seed: DEFAULT_WORLD_SEED,
+        },
+    ));
+    let fixed_step = app.world().resource::<Time<Fixed>>().timestep();
+    app.insert_resource(TimeUpdateStrategy::ManualDuration(fixed_step));
+    app.finish();
+    app.cleanup();
+    app.update();
+    app.update();
+
+    // TwoStoryHouse is at (18.5, 0.0, 0.0) with yaw = 90 deg:
+    // - Front doorway faces -X (West) at world x = 14.0, z = 0.0
+    // - Staircase runs along North wall (z in [-4.65, -2.65]) rising East (+X) from x = 16.3 to 20.9
+    // - Floor 2 top surface is y = 3.40m with East landing at x in [20.9, 22.65]
+    let east_yaw = 3.0 * std::f32::consts::FRAC_PI_2; // forward_from_yaw -> +X
+    let north_yaw = 0.0; // forward_from_yaw -> -Z
+    let south_yaw = std::f32::consts::PI; // forward_from_yaw -> +Z
+    let west_yaw = std::f32::consts::FRAC_PI_2; // forward_from_yaw -> -X
+
+    // 1. Start outside the front porch at (11.5, 0.0, 0.0) and walk East through the doorway into Floor 1.
+    let start = CharacterState::standing_at(11.5, 0.0, 0.0, east_yaw);
+    let entity = app
+        .world_mut()
+        .spawn((
+            NetEntityId(EntityId(77)),
+            start,
+            PendingInput::default(),
+            Transform::from_translation(start.position),
+        ))
+        .id();
+
+    step_ticks(
+        &mut app,
+        entity,
+        InputCommand {
+            move_forward: 1.0,
+            yaw: east_yaw,
+            ..Default::default()
+        },
+        19, // ~4.4m East -> inside Floor 1 around x = 15.9, z = 0.0
+    );
+    let on_floor1 = *app.world().get::<CharacterState>(entity).unwrap();
+    assert!(on_floor1.grounded, "player should be grounded on Floor 1");
+    assert!(
+        on_floor1.position.x > 15.0 && on_floor1.position.x < 17.5,
+        "expected player inside Floor 1 doorway, got {:?}",
+        on_floor1.position
+    );
+    assert!(
+        (on_floor1.position.y - CHARACTER_HALF_HEIGHT).abs() < 0.12,
+        "Floor 1 feet should be at y=0.0, got center y={}",
+        on_floor1.position.y
+    );
+
+    // 2. Walk North (-Z) to align with the bottom of the interior staircase (z ~ -3.6).
+    step_ticks(
+        &mut app,
+        entity,
+        InputCommand {
+            move_forward: 1.0,
+            yaw: north_yaw,
+            ..Default::default()
+        },
+        16, // ~3.7m North -> z ~ -3.65 (aligned with staircase x-span)
+    );
+    let at_stair_foot = *app.world().get::<CharacterState>(entity).unwrap();
+    assert!(
+        at_stair_foot.grounded && at_stair_foot.position.z < -3.0,
+        "expected player aligned at foot of stairs, got {:?}",
+        at_stair_foot.position
+    );
+
+    // 3. Climb straight East (+X) up the interior staircase onto the Floor 2 landing (y = 3.40m).
+    step_ticks(
+        &mut app,
+        entity,
+        InputCommand {
+            move_forward: 1.0,
+            yaw: east_yaw,
+            ..Default::default()
+        },
+        30, // ~7.0m horizontal travel up the 36.5-deg ramp onto landing x ~ 21.8
+    );
+    let on_landing = *app.world().get::<CharacterState>(entity).unwrap();
+    assert!(
+        on_landing.grounded,
+        "player must stay grounded climbing the interior staircase onto Floor 2"
+    );
+    assert!(
+        (on_landing.position.y - (3.40 + CHARACTER_HALF_HEIGHT)).abs() < 0.15,
+        "expected player on Floor 2 (feet y=3.40 -> center ~4.30), got {:?}",
+        on_landing.position
+    );
+
+    // 4. Turn South (+Z) past the stairwell guardrail, then West (-X) into the center of Floor 2.
+    step_ticks(
+        &mut app,
+        entity,
+        InputCommand {
+            move_forward: 1.0,
+            yaw: south_yaw,
+            ..Default::default()
+        },
+        16, // ~3.7m South to z ~ 0.0
+    );
+    step_ticks(
+        &mut app,
+        entity,
+        InputCommand {
+            move_forward: 1.0,
+            yaw: west_yaw,
+            ..Default::default()
+        },
+        14, // ~3.2m West to center of Floor 2 around x ~ 18.5
+    );
+    let on_floor2_center = *app.world().get::<CharacterState>(entity).unwrap();
+    assert!(on_floor2_center.grounded);
+    assert!(
+        (on_floor2_center.position.y - (3.40 + CHARACTER_HALF_HEIGHT)).abs() < 0.15,
+        "expected player grounded in Floor 2 main room, got {:?}",
+        on_floor2_center.position
+    );
+
+    // 5. Verify overhead ceiling detection (with TwoStoryHouse collider Name) and multi-story cursor
+    // aiming on Floor 1, inside the stairwell opening, and on Floor 2.
+    #[derive(Resource, Default)]
+    struct HouseChecks(Vec<String>);
+    app.init_resource::<HouseChecks>();
+
+    app.add_systems(
+        Update,
+        |sq: SpatialQuery, names: Query<&Name>, mut errs: ResMut<HouseChecks>| {
+            let filter = world_static_filter();
+
+            // A) Floor 1 main room -> ceiling is Floor 2 underside (~3.15m) owned by TwoStoryHouse.
+            let f1_pos = Vec3::new(18.5, CHARACTER_HALF_HEIGHT, 0.0);
+            let f1_hit = sq.cast_ray(f1_pos + Vec3::Y * 0.9, Dir3::Y, 12.0, true, &filter);
+            match f1_hit {
+                Some(h) => {
+                    let ceil_y = f1_pos.y + 0.9 + h.distance;
+                    if !(2.9..=3.4).contains(&ceil_y) {
+                        errs.0
+                            .push(format!("Floor 1 ceiling expected ~3.15m, got {ceil_y:.2}m"));
+                    }
+                    let prop_name = names.get(h.entity).ok().map(Name::as_str);
+                    if prop_name != Some("TwoStoryHouse") {
+                        errs.0.push(format!(
+                            "Floor 1 ceiling collider Name expected Some(\"TwoStoryHouse\"), got {prop_name:?}"
+                        ));
+                    }
+                }
+                None => errs.0.push("no ceiling hit above Floor 1".to_string()),
+            }
+
+            // B) Stairwell opening on Floor 1 -> ray passes through Floor 2 hole and still hits
+            //    TwoStoryHouse roof (~7.2..8.5m) within the 12m probe distance!
+            let stair_pos = Vec3::new(17.0, CHARACTER_HALF_HEIGHT, -3.5);
+            let stair_hit = sq.cast_ray(stair_pos + Vec3::Y * 0.9, Dir3::Y, 12.0, true, &filter);
+            match stair_hit {
+                Some(h) => {
+                    let ceil_y = stair_pos.y + 0.9 + h.distance;
+                    if !(6.5..=9.5).contains(&ceil_y) {
+                        errs.0.push(format!(
+                            "stairwell opening ceiling expected roof (6.5..9.5m), got {ceil_y:.2}m"
+                        ));
+                    }
+                    let prop_name = names.get(h.entity).ok().map(Name::as_str);
+                    if prop_name != Some("TwoStoryHouse") {
+                        errs.0.push(format!(
+                            "stairwell roof collider Name expected Some(\"TwoStoryHouse\"), got {prop_name:?}"
+                        ));
+                    }
+                }
+                None => errs
+                    .0
+                    .push("no roof hit through stairwell opening from Floor 1".to_string()),
+            }
+
+            // C) Floor 2 main room -> ceiling is pitched Roof (~8.5..9.3m) owned by TwoStoryHouse.
+            let f2_pos = Vec3::new(18.5, 3.40 + CHARACTER_HALF_HEIGHT, 0.0);
+            let f2_hit = sq.cast_ray(f2_pos + Vec3::Y * 0.9, Dir3::Y, 12.0, true, &filter);
+            let Some(f2_h) = f2_hit else {
+                errs.0.push("no roof hit above Floor 2".to_string());
+                return;
+            };
+            let f2_ceil_y = f2_pos.y + 0.9 + f2_h.distance;
+            if !(6.5..=9.5).contains(&f2_ceil_y) {
+                errs.0
+                    .push(format!("Floor 2 roof expected 6.5..9.5m, got {f2_ceil_y:.2}m"));
+            }
+
+            // D) High-angle cursor aiming on Floor 1 pierces Roof & Floor 2 to land on Floor 1 (y ~ 0).
+            let f1_cutaway = Some((f1_pos.y + 1.1).min(3.15 - 0.15));
+            let cam_f1 = f1_pos + Vec3::new(-9.0, 11.5, 4.0);
+            let target_f1 = Vec3::new(18.0, 0.02, 1.0);
+            let aim_f1 = raycast_crosshair_aim(
+                cam_f1,
+                Dir3::new(target_f1 - cam_f1).unwrap(),
+                80.0,
+                f1_cutaway,
+                Some(EntityId(77)),
+                &[],
+                &sq,
+                &filter,
+            );
+            let clamped_f1 = clamp_ground_aim_point(f1_pos, aim_f1.ground_point, 24.0, &sq, &filter);
+            if clamped_f1.y.abs() > 0.25 {
+                errs.0.push(format!(
+                    "Floor 1 cursor aim snapped off ground floor: raw={:?}, clamped={:?}",
+                    aim_f1.ground_point, clamped_f1
+                ));
+            }
+
+            // E) High-angle cursor aiming on Floor 2 pierces Roof and lands on Floor 2 (y ~ 3.40),
+            //    neither snapping up to the roof nor dropping down to Floor 1!
+            let f2_cutaway = Some((f2_pos.y + 1.1).min(f2_ceil_y - 0.15));
+            let cam_f2 = f2_pos + Vec3::new(-9.0, 11.5, 4.0);
+            let target_f2 = Vec3::new(18.0, 3.42, 1.0);
+            let aim_f2 = raycast_crosshair_aim(
+                cam_f2,
+                Dir3::new(target_f2 - cam_f2).unwrap(),
+                80.0,
+                f2_cutaway,
+                Some(EntityId(77)),
+                &[],
+                &sq,
+                &filter,
+            );
+            let clamped_f2 = clamp_ground_aim_point(f2_pos, aim_f2.ground_point, 24.0, &sq, &filter);
+            if (clamped_f2.y - 3.40).abs() > 0.25 {
+                errs.0.push(format!(
+                    "Floor 2 cursor aim missed Floor 2 slab (y=3.40): raw={:?}, clamped={:?}",
+                    aim_f2.ground_point, clamped_f2
+                ));
+            }
+        },
+    );
+    app.update();
+
+    let errors = &app.world().resource::<HouseChecks>().0;
+    assert!(
+        errors.is_empty(),
+        "two-story house physics/aim failures:\n{}",
+        errors.join("\n")
+    );
+}

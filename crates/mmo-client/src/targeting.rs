@@ -128,11 +128,12 @@ fn update_cursor_aim(
         })
         .collect();
 
-    // When the player is inside a cave or under a ship's upper canopy (under a hidden roof),
-    // pierce through overhead roof shells, downward-facing ceilings, and hollow wall backfaces
-    // above player head height so cursor aiming lands cleanly on the floor/deck at player level.
+    // When the player is inside a cave, multi-story building, or under a ship's upper canopy
+    // (under a hidden roof), pierce through overhead roof shells, upper stories, downward-facing
+    // ceilings, and hollow wall backfaces above player head height so cursor aiming lands cleanly
+    // on the floor/deck at player level.
     let indoor_cutaway_y = under_roof
-        .0
+        .ceiling_y
         .map(|ceiling_y| (player_pos.y + 1.1).min(ceiling_y - 0.15));
 
     let world_filter = world_solid_filter();

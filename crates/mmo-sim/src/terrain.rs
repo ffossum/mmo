@@ -271,12 +271,14 @@ pub fn spawn_world_geometry(
                 });
                 let transform = Transform::from_translation(prop.position_vec3())
                     .with_rotation(Quat::from_rotation_y(prop.yaw_rad()));
-                spawn_trimesh_collider_at(commands, &mesh, transform).unwrap_or_else(|err| {
-                    panic!(
-                        "failed to build trimesh collider for prop '{}': {err}",
-                        prop.name
-                    )
-                });
+                let entity =
+                    spawn_trimesh_collider_at(commands, &mesh, transform).unwrap_or_else(|err| {
+                        panic!(
+                            "failed to build trimesh collider for prop '{}': {err}",
+                            prop.name
+                        )
+                    });
+                commands.entity(entity).insert(Name::new(prop.name.clone()));
             }
 
             spawn_zone_transports(commands, &manifest, active_transports);
