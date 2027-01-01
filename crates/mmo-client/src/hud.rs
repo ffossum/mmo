@@ -1,9 +1,13 @@
+use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 use bevy::prelude::*;
 use lightyear::prelude::{Connected, Disconnected, Interpolated, PingManager};
 use mmo_protocol::{CharacterState, Faction, PlayerAppearance, UnitFaction};
 use mmo_sim::ZoneManifest;
 
 use crate::net::{ClientConnectionEntity, LocalPlayerEntity, ReceivedWelcome};
+
+/// Refresh cadence for the top-right FPS readout so numbers stay legible without per-frame UI churn.
+const FPS_REFRESH_SECS: f32 = 0.20;
 
 /// Toggleable debug HUD state (`F3` toggles overlay, `F4` toggles logical ghost capsule).
 #[derive(Resource, Debug)]
@@ -27,14 +31,37 @@ struct DebugHudRoot;
 #[derive(Component)]
 struct DebugHudText;
 
-/// Renders a compact `F3`-toggleable telemetry & controls overlay in the top-left corner.
+#[derive(Component)]
+struct FpsCounterText;
+
+#[derive(Resource, Debug)]
+struct FpsRefreshTimer(Timer);
+
+impl Default for FpsRefreshTimer {
+    fn default() -> Self {
+        Self(Timer::from_seconds(FPS_REFRESH_SECS, TimerMode::Repeating))
+    }
+}
+
+/// Renders an always-visible top-right FPS counter and a compact `F3`-toggleable telemetry &
+/// controls overlay in the top-left corner.
 pub struct DebugHudPlugin;
 
 impl Plugin for DebugHudPlugin {
     fn build(&self, app: &mut App) {
+        if !app.is_plugin_added::<FrameTimeDiagnosticsPlugin>() {
+            app.add_plugins(FrameTimeDiagnosticsPlugin::default());
+        }
         app.init_resource::<DebugHudState>()
-            .add_systems(Startup, spawn_debug_hud)
-            .add_systems(Update, (toggle_debug_hud, update_debug_hud_text).chain());
+            .init_resource::<FpsRefreshTimer>()
+            .add_systems(Startup, (spawn_debug_hud, spawn_fps_counter))
+            .add_systems(
+                Update,
+                (
+                    (toggle_debug_hud, update_debug_hud_text).chain(),
+                    update_fps_counter_text,
+                ),
+            );
     }
 }
 
@@ -63,6 +90,65 @@ fn spawn_debug_hud(mut commands: Commands) {
                 TextColor(Color::srgb(0.92, 0.96, 1.0)),
             ));
         });
+}
+
+fn spawn_fps_counter(mut commands: Commands) {
+    commands
+        .spawn((
+            Name::new("FpsCounterRoot"),
+            Node {
+                position_type: PositionType::Absolute,
+                top: Val::Px(12.0),
+                right: Val::Px(12.0),
+                padding: UiRect::axes(Val::Px(10.0), Val::Px(6.0)),
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.05, 0.07, 0.10, 0.72)),
+        ))
+        .with_children(|parent| {
+            parent.spawn((
+                FpsCounterText,
+                Text::new("-- FPS"),
+                TextFont {
+                    font_size: FontSize::Px(14.0),
+                    ..default()
+                },
+                TextColor(Color::srgb(0.45, 0.95, 0.55)),
+            ));
+        });
+}
+
+fn update_fps_counter_text(
+    time: Res<Time>,
+    mut timer: ResMut<FpsRefreshTimer>,
+    diagnostics: Res<DiagnosticsStore>,
+    mut query: Query<(&mut Text, &mut TextColor), With<FpsCounterText>>,
+) {
+    if !timer.0.tick(time.delta()).just_finished() {
+        return;
+    }
+    let Ok((mut text, mut color)) = query.single_mut() else {
+        return;
+    };
+
+    let fps = diagnostics
+        .get(&FrameTimeDiagnosticsPlugin::FPS)
+        .and_then(|d| d.smoothed());
+    let frame_ms = diagnostics
+        .get(&FrameTimeDiagnosticsPlugin::FRAME_TIME)
+        .and_then(|d| d.smoothed());
+
+    if let Some(fps) = fps {
+        let ms = frame_ms.unwrap_or(if fps > 0.0 { 1000.0 / fps } else { 0.0 });
+        text.0 = format!("{fps:>3.0} FPS ({ms:.1} ms)");
+        color.0 = if fps >= 55.0 {
+            Color::srgb(0.45, 0.95, 0.55)
+        } else if fps >= 30.0 {
+            Color::srgb(0.98, 0.82, 0.32)
+        } else {
+            Color::srgb(0.98, 0.36, 0.32)
+        };
+    }
 }
 
 fn toggle_debug_hud(
