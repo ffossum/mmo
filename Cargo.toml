@@ -25,3 +25,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 mmo-protocol = { path = "crates/mmo-protocol" }
 mmo-sim = { path = "crates/mmo-sim" }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
