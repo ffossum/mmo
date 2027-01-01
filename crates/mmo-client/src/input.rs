@@ -1,7 +1,7 @@
 use bevy::prelude::*;
 use lightyear::prelude::client::input::InputSystems;
-use mmo_protocol::{CastState, CharacterState, CombatVitals, InputCommand};
-use mmo_sim::{forward_from_yaw, yaw_toward};
+use mmo_protocol::{CastState, CharacterState, CombatVitals, InputCommand, TransportId};
+use mmo_sim::{ActiveTransports, SimPreSet, forward_from_yaw, yaw_toward};
 
 use crate::camera::{CameraControlSet, OrbitCamera};
 use crate::net::{DesiredInput, LocalPlayerEntity};
@@ -12,19 +12,34 @@ use crate::targeting::CrosshairAimState;
 #[derive(Resource, Debug, Default)]
 struct JumpLatch(bool);
 
-/// Captures camera-relative WASD + Space inputs with combat-aware cursor facing:
+/// Tracks the local player's locked heading relative to a carrying moving transport while idle
+/// out-of-combat so the character rotates smoothly and drift-free with a turning ship.
+#[derive(Resource, Debug, Default, Clone, Copy)]
+struct TransportFacingLock {
+    deck_lock: Option<(TransportId, f32)>,
+}
+
+/// Captures camera-relative WASD + Space inputs with combat-aware cursor facing and rotating
+/// transport carry:
 /// - In combat, casting, or briefly after firing an opening attack -> continuously face the
 ///   mouse cursor (`aim.yaw`) while moving camera-relative (100% speed normally, 65% while casting).
-/// - Out of combat -> WASD automatically turns the character in the direction they're running.
+/// - Out of combat -> WASD automatically turns the character in the direction they're running;
+///   standing idle on a rotating transport keeps the character's facing locked to the deck.
 pub struct PlayerInputPlugin;
 
 impl Plugin for PlayerInputPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<JumpLatch>()
+            .init_resource::<TransportFacingLock>()
             .add_systems(Update, sample_keyboard_and_facing.after(CameraControlSet))
             .add_systems(
                 FixedPreUpdate,
-                consume_jump_latch.after(InputSystems::WriteClientInputs),
+                (
+                    sync_transport_facing_lock_for_tick
+                        .after(SimPreSet::UpdateTransports)
+                        .before(InputSystems::WriteClientInputs),
+                    consume_jump_latch.after(InputSystems::WriteClientInputs),
+                ),
             );
     }
 }
@@ -88,6 +103,34 @@ fn stabilize_yaw(candidate_yaw: f32, prev_yaw: f32) -> f32 {
     }
 }
 
+/// Resolves an idle character's world yaw while standing on a rotating transport, returning
+/// `(effective_prev_yaw, next_deck_lock)`.
+///
+/// While idle out-of-combat on a transport (`!overridden_by_player`), locks the character's yaw
+/// relative to the deck so `world_yaw = transport_yaw + local_yaw` turns cleanly with the ship
+/// with zero cumulative float drift. Movement, combat/cast cursor aiming, or disembarking clears
+/// the lock cleanly.
+#[must_use]
+pub fn resolve_transport_facing_lock(
+    deck_lock: Option<(TransportId, f32)>,
+    standing_on: Option<(TransportId, f32)>,
+    prev_character_yaw: f32,
+    overridden_by_player: bool,
+) -> (f32, Option<(TransportId, f32)>) {
+    if overridden_by_player {
+        return (prev_character_yaw, None);
+    }
+    let Some((tid, transport_yaw)) = standing_on else {
+        return (prev_character_yaw, None);
+    };
+    let local_yaw = match deck_lock {
+        Some((locked_tid, locked_local)) if locked_tid == tid => locked_local,
+        _ => (prev_character_yaw - transport_yaw).rem_euclid(std::f32::consts::TAU),
+    };
+    let world_yaw = (transport_yaw + local_yaw).rem_euclid(std::f32::consts::TAU);
+    (world_yaw, Some((tid, local_yaw)))
+}
+
 /// Pure camera-relative movement & combat-aware facing calculation.
 #[must_use]
 pub fn compute_character_input(ctx: CharacterInputContext) -> InputCommand {
@@ -146,6 +189,8 @@ type LocalPlayerInputItem<'a> = (
 fn sample_keyboard_and_facing(
     keys: Res<ButtonInput<KeyCode>>,
     mut jump_latch: ResMut<JumpLatch>,
+    mut facing_lock: ResMut<TransportFacingLock>,
+    active_transports: Option<Res<ActiveTransports>>,
     local_player: Res<LocalPlayerEntity>,
     aim_state: Res<CrosshairAimState>,
     local_query: Query<LocalPlayerInputItem<'_>>,
@@ -176,21 +221,37 @@ fn sample_keyboard_and_facing(
         return;
     };
 
-    let (player_alive, in_combat, is_casting) = local_player
+    let (standing_on_id, player_alive, in_combat, is_casting) = local_player
         .0
         .and_then(|e| local_query.get(e).ok())
-        .map(|(_, vitals, cast)| {
+        .map(|(state, vitals, cast)| {
             (
+                state.standing_on,
                 vitals.is_none_or(|v| v.alive),
                 vitals.is_some_and(|v| v.in_combat),
                 cast.is_some_and(|c| c.0.is_some()),
             )
         })
-        .unwrap_or((true, false, false));
+        .unwrap_or((None, true, false, false));
+
+    let standing_on = standing_on_id.and_then(|tid| {
+        active_transports
+            .as_deref()
+            .and_then(|t| t.curr_pose(tid))
+            .map(|pose| (tid, pose.yaw))
+    });
 
     if !player_alive {
+        let (locked_yaw, next_lock) = resolve_transport_facing_lock(
+            facing_lock.deck_lock,
+            standing_on,
+            cam.character_yaw,
+            false,
+        );
+        facing_lock.deck_lock = next_lock;
+        cam.character_yaw = locked_yaw;
         desired.0 = InputCommand {
-            yaw: cam.character_yaw,
+            yaw: locked_yaw,
             ..Default::default()
         };
         return;
@@ -206,16 +267,48 @@ fn sample_keyboard_and_facing(
         cam.character_yaw,
     );
 
+    let has_move_input = forward != 0.0 || right != 0.0;
+    let overridden_by_player = cursor_face_yaw.is_some() || has_move_input;
+    let (effective_prev_yaw, next_lock) = resolve_transport_facing_lock(
+        facing_lock.deck_lock,
+        standing_on,
+        cam.character_yaw,
+        overridden_by_player,
+    );
+    facing_lock.deck_lock = next_lock;
+
     let cmd = compute_character_input(CharacterInputContext {
         cam_forward_axis: forward,
         cam_right_axis: right,
         camera_yaw: cam.camera_yaw,
-        prev_character_yaw: cam.character_yaw,
+        prev_character_yaw: effective_prev_yaw,
         cursor_face_yaw,
         jump: jump_latch.0 || keys.pressed(KeyCode::Space),
     });
     cam.character_yaw = cmd.yaw;
     desired.0 = cmd;
+}
+
+/// Refreshes `DesiredInput::yaw` on the exact `FixedPreUpdate` tick after `update_transport_colliders`
+/// advances a turning transport's pose, keeping `transport_local_yaw` rock-solid constant with zero
+/// 1-tick phase lag during ship rotation.
+fn sync_transport_facing_lock_for_tick(
+    facing_lock: Res<TransportFacingLock>,
+    active_transports: Option<Res<ActiveTransports>>,
+    mut cameras: Query<&mut OrbitCamera>,
+    mut desired: ResMut<DesiredInput>,
+) {
+    let Some((tid, local_yaw)) = facing_lock.deck_lock else {
+        return;
+    };
+    let Some(curr_pose) = active_transports.as_deref().and_then(|t| t.curr_pose(tid)) else {
+        return;
+    };
+    let exact_world_yaw = (curr_pose.yaw + local_yaw).rem_euclid(std::f32::consts::TAU);
+    desired.0.yaw = exact_world_yaw;
+    if let Ok(mut cam) = cameras.single_mut() {
+        cam.character_yaw = exact_world_yaw;
+    }
 }
 
 fn consume_jump_latch(mut jump_latch: ResMut<JumpLatch>) {
@@ -325,5 +418,43 @@ mod tests {
             jump: false,
         });
         assert!(angle_diff(turned.yaw, turned_yaw) < 1e-6);
+    }
+
+    #[test]
+    fn idle_character_rotates_with_ship_and_yields_to_movement_or_disembark() {
+        let ship = TransportId::new(2);
+
+        // Board ship (ship yaw = 0.0) facing 0.5 rad relative to deck, standing idle.
+        let (yaw0, lock0) = resolve_transport_facing_lock(None, Some((ship, 0.0)), 0.5, false);
+        assert!(angle_diff(yaw0, 0.5) < 1e-5);
+        assert_eq!(lock0, Some((ship, 0.5)));
+
+        // Ship turns by +1.2 rad (~69 deg) -> character rotates identically with the deck!
+        let (yaw1, lock1) = resolve_transport_facing_lock(lock0, Some((ship, 1.2)), yaw0, false);
+        assert!(angle_diff(yaw1, 1.7) < 1e-5);
+        assert_eq!(lock1, Some((ship, 0.5)));
+
+        // Ship turns past TAU (e.g. 6.0 rad) -> wraps cleanly without drift.
+        let (yaw2, lock2) = resolve_transport_facing_lock(lock1, Some((ship, 6.0)), yaw1, false);
+        let expected = (6.0_f32 + 0.5).rem_euclid(std::f32::consts::TAU);
+        assert!(angle_diff(yaw2, expected) < 1e-5);
+        assert_eq!(lock2, Some((ship, 0.5)));
+
+        // Player actively moves or aims in combat -> clears lock and lets player turn freely.
+        let (yaw_move, lock_move) =
+            resolve_transport_facing_lock(lock2, Some((ship, 6.0)), 2.2, true);
+        assert!(angle_diff(yaw_move, 2.2) < 1e-5);
+        assert_eq!(lock_move, None);
+
+        // Stopping again re-locks onto the new deck-relative heading.
+        let (yaw_relock, lock_new) =
+            resolve_transport_facing_lock(lock_move, Some((ship, 6.0)), 2.2, false);
+        assert!(angle_diff(yaw_relock, 2.2) < 1e-5);
+        assert!(lock_new.is_some());
+
+        // Disembarking preserves last world yaw and clears lock.
+        let (yaw_off, lock_off) = resolve_transport_facing_lock(lock_new, None, yaw_relock, false);
+        assert!(angle_diff(yaw_off, 2.2) < 1e-5);
+        assert_eq!(lock_off, None);
     }
 }
