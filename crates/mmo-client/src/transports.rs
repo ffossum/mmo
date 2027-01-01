@@ -12,6 +12,8 @@ use mmo_sim::{
     evaluate_transport_pose,
 };
 
+use crate::occlusion::OcclusionCutoutTarget;
+
 /// System set in `Update` where transport visual transforms and `RenderedTransportPoses` refresh
 /// before character visuals, camera, and cursor aiming consume them.
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -80,6 +82,7 @@ fn spawn_transport_visuals(
                 commands
                     .spawn((
                         Name::new(format!("TransportVisual-{}", transport.name)),
+                        OcclusionCutoutTarget,
                         TransportVisual {
                             transport_id: transport.id,
                         },
@@ -119,6 +122,7 @@ fn spawn_transport_visuals(
                     asset_server.load(GltfAssetLabel::Scene(0).from_asset(visual_asset.clone()));
                 commands.spawn((
                     Name::new(format!("TransportVisual-{}", transport.name)),
+                    OcclusionCutoutTarget,
                     TransportVisual {
                         transport_id: transport.id,
                     },

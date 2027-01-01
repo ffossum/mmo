@@ -9,6 +9,7 @@ use mmo_client::combat_vfx::CombatVfxPlugin;
 use mmo_client::hud::DebugHudPlugin;
 use mmo_client::input::PlayerInputPlugin;
 use mmo_client::net::{ClientNetConfig, MmoClientNetPlugin};
+use mmo_client::occlusion::OcclusionCutoutPlugin;
 use mmo_client::targeting::TargetingAndCombatInputPlugin;
 use mmo_client::transports::TransportVisualsPlugin;
 use mmo_client::world::WorldRenderPlugin;
@@ -124,6 +125,7 @@ fn main() {
                 }),
             MmoClientNetPlugin { config },
             WorldRenderPlugin,
+            OcclusionCutoutPlugin,
             TransportVisualsPlugin,
             CharacterVisualsPlugin,
             OrbitCameraPlugin,

@@ -11,6 +11,7 @@ use mmo_sim::{
 
 use crate::characters::CharacterVisualSet;
 use crate::net::{CombatInputSet, LocalPlayerEntity};
+use crate::occlusion::OcclusionCutoutTarget;
 
 /// Upward ray distance used to detect overhead roofs, upper stories, and tall gable ceilings
 /// (e.g. looking straight up through an interior stairwell from Floor 1).
@@ -254,6 +255,7 @@ fn spawn_world_visuals(
                     asset_server.load(GltfAssetLabel::Scene(0).from_asset(visual_asset.clone()));
                 commands.spawn((
                     Name::new(format!("TerrainMeshVisual-{idx}")),
+                    OcclusionCutoutTarget,
                     WorldAssetRoot(scene_handle),
                     Transform::default(),
                 ));
@@ -276,6 +278,7 @@ fn spawn_world_visuals(
         });
         commands.spawn((
             Name::new(obstacle.name.clone()),
+            OcclusionCutoutTarget,
             Mesh3d(mesh),
             MeshMaterial3d(mat),
             Transform::from_translation(Vec3::from_array(obstacle.center)),
@@ -289,6 +292,7 @@ fn spawn_world_visuals(
         let prop_pos = prop.position_vec3();
         commands.spawn((
             Name::new(prop.name.clone()),
+            OcclusionCutoutTarget,
             StaticPropVisual {
                 name: prop.name.clone(),
                 base_y: prop_pos.y,

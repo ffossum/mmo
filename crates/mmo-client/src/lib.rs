@@ -6,6 +6,7 @@ pub mod combat_vfx;
 pub mod hud;
 pub mod input;
 pub mod net;
+pub mod occlusion;
 pub mod targeting;
 pub mod transports;
 pub mod world;

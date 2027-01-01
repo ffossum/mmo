@@ -15,6 +15,10 @@ const CAMERA_TARGET_HEIGHT: f32 = 0.65;
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CameraControlSet;
 
+/// System set where `OrbitCamera` commits its final rendered world `Transform` for the frame.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CameraTransformSet;
+
 /// High-angled V Rising–style orbit camera with a free cursor that temporarily locks & hides
 /// strictly while RMB is held to rotate the camera.
 #[derive(Component, Debug)]
@@ -61,6 +65,7 @@ impl Plugin for OrbitCameraPlugin {
             (
                 update_orbit_controls.in_set(CameraControlSet),
                 position_orbit_camera
+                    .in_set(CameraTransformSet)
                     .after(CameraControlSet)
                     .after(CharacterVisualSet),
             ),
